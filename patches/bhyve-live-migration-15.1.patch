@@ -1,0 +1,2112 @@
+diff --git a/lib/libvmmapi/amd64/vmmapi_machdep.c b/lib/libvmmapi/amd64/vmmapi_machdep.c
+index 806c31abf..ec34a06ba 100644
+--- a/lib/libvmmapi/amd64/vmmapi_machdep.c
++++ b/lib/libvmmapi/amd64/vmmapi_machdep.c
+@@ -84,7 +84,8 @@ const char *vm_capstrmap[] = {
+ 	VM_GET_INTINFO,			\
+ 	VM_RESTART_INSTRUCTION,		\
+ 	VM_SNAPSHOT_REQ,		\
+-	VM_RESTORE_TIME
++	VM_RESTORE_TIME,		\
++	VM_GET_DIRTY_BITMAP
+ 
+ const cap_ioctl_t vm_ioctl_cmds[] = {
+ 	VM_COMMON_IOCTLS,
+diff --git a/lib/libvmmapi/vmmapi.c b/lib/libvmmapi/vmmapi.c
+index 77f0f8f5c..d2634d346 100644
+--- a/lib/libvmmapi/vmmapi.c
++++ b/lib/libvmmapi/vmmapi.c
+@@ -1240,6 +1240,24 @@ vm_restore_time(struct vmctx *ctx)
+ 	dummy = 0;
+ 	return (ioctl(ctx->fd, VM_RESTORE_TIME, &dummy));
+ }
++
++int
++vm_get_dirty_bitmap(struct vmctx *ctx, vm_paddr_t gpa, size_t len,
++    uint64_t *bitmap, int flags, size_t *ndirty)
++{
++	struct vm_dirty_bitmap db;
++	int error;
++
++	bzero(&db, sizeof(db));
++	db.gpa = gpa;
++	db.len = len;
++	db.bitmap = bitmap;
++	db.flags = flags;
++	error = ioctl(ctx->fd, VM_GET_DIRTY_BITMAP, &db);
++	if (error == 0 && ndirty != NULL)
++		*ndirty = db.ndirty;
++	return (error);
++}
+ #endif
+ 
+ int
+diff --git a/lib/libvmmapi/vmmapi.h b/lib/libvmmapi/vmmapi.h
+index b637c45d1..5613f67ce 100644
+--- a/lib/libvmmapi/vmmapi.h
++++ b/lib/libvmmapi/vmmapi.h
+@@ -289,6 +289,8 @@ void	vm_setup_freebsd_gdt(uint64_t *gdtr);
+  */
+ int	vm_snapshot_req(struct vmctx *ctx, struct vm_snapshot_meta *meta);
+ int	vm_restore_time(struct vmctx *ctx);
++int	vm_get_dirty_bitmap(struct vmctx *ctx, vm_paddr_t gpa, size_t len,
++	    uint64_t *bitmap, int flags, size_t *ndirty);
+ 
+ /*
+  * Deprecated interfaces, do not use them in new code.
+diff --git a/sys/amd64/include/vmm_dev.h b/sys/amd64/include/vmm_dev.h
+index f1c07a983..1f534b9a9 100644
+--- a/sys/amd64/include/vmm_dev.h
++++ b/sys/amd64/include/vmm_dev.h
+@@ -237,6 +237,27 @@ struct vm_rtc_data {
+ 	uint8_t		value;
+ };
+ 
++/*
++ * Dirty page tracking, used by live migration.
++ *
++ * Reports, for the 'len' bytes of guest physical address space starting at
++ * 'gpa', which pages have been modified since the previous call made with
++ * VM_DIRTY_BITMAP_CLEAR.  With VM_DIRTY_BITMAP_ALL, and on the first call,
++ * every page that has content (resident or swapped out) is reported.  Bit
++ * 'i' of 'bitmap' corresponds to the page at 'gpa + i * PAGE_SIZE'.
++ * 'ndirty' returns the number of bits set.
++ */
++struct vm_dirty_bitmap {
++	vm_paddr_t	gpa;
++	size_t		len;
++	uint64_t	*bitmap;
++	size_t		ndirty;
++	int		flags;
++};
++#define	VM_DIRTY_BITMAP_CLEAR	0x1	/* reset the dirty state after reading */
++#define	VM_DIRTY_BITMAP_ALL	0x2	/* report all pages with content */
++#define	VM_DIRTY_BITMAP_MAXLEN	(64UL * 1024 * 1024 * 1024)
++
+ struct vm_cpu_topology {
+ 	uint16_t	sockets;
+ 	uint16_t	cores;
+@@ -341,7 +362,10 @@ enum {
+ 	/* checkpoint */
+ 	IOCNUM_SNAPSHOT_REQ = 113,
+ 
+-	IOCNUM_RESTORE_TIME = 115
++	IOCNUM_RESTORE_TIME = 115,
++
++	/* live migration */
++	IOCNUM_GET_DIRTY_BITMAP = 120,
+ };
+ 
+ #define	VM_RUN		\
+@@ -468,4 +492,6 @@ enum {
+ 	_IOWR('v', IOCNUM_SNAPSHOT_REQ, struct vm_snapshot_meta)
+ #define VM_RESTORE_TIME \
+ 	_IOWR('v', IOCNUM_RESTORE_TIME, int)
++#define	VM_GET_DIRTY_BITMAP \
++	_IOWR('v', IOCNUM_GET_DIRTY_BITMAP, struct vm_dirty_bitmap)
+ #endif
+diff --git a/sys/amd64/vmm/vmm_dev_machdep.c b/sys/amd64/vmm/vmm_dev_machdep.c
+index 55fccf8f2..abafba3d5 100644
+--- a/sys/amd64/vmm/vmm_dev_machdep.c
++++ b/sys/amd64/vmm/vmm_dev_machdep.c
+@@ -140,6 +140,7 @@ const struct vmmdev_ioctl vmmdev_machdep_ioctls[] = {
+ #endif
+ 	VMMDEV_IOCTL(VM_SNAPSHOT_REQ, VMMDEV_IOCTL_LOCK_ALL_VCPUS),
+ 	VMMDEV_IOCTL(VM_RESTORE_TIME, VMMDEV_IOCTL_LOCK_ALL_VCPUS),
++	VMMDEV_IOCTL(VM_GET_DIRTY_BITMAP, VMMDEV_IOCTL_SLOCK_MEMSEGS),
+ #endif
+ 
+ #ifdef COMPAT_FREEBSD13
+@@ -586,6 +587,9 @@ vmmdev_machdep_ioctl(struct vm *vm, struct vcpu *vcpu, u_long cmd, caddr_t data,
+ 	case VM_RESTORE_TIME:
+ 		error = vm_restore_time(vm);
+ 		break;
++	case VM_GET_DIRTY_BITMAP:
++		error = vm_get_dirty_bitmap(vm, (struct vm_dirty_bitmap *)data);
++		break;
+ #endif
+ 	default:
+ 		error = ENOTTY;
+diff --git a/sys/dev/vmm/vmm_mem.c b/sys/dev/vmm/vmm_mem.c
+index 5a73cbf7f..6d5170f30 100644
+--- a/sys/dev/vmm/vmm_mem.c
++++ b/sys/dev/vmm/vmm_mem.c
+@@ -5,9 +5,11 @@
+  * All rights reserved.
+  */
+ 
+-#include <sys/types.h>
++#include <sys/param.h>
++#include <sys/kernel.h>
+ #include <sys/lock.h>
+ #include <sys/malloc.h>
++#include <sys/rwlock.h>
+ #include <sys/sx.h>
+ #include <sys/systm.h>
+ 
+@@ -20,12 +22,54 @@
+ #include <vm/vm_map.h>
+ #include <vm/vm_object.h>
+ #include <vm/vm_page.h>
++#include <vm/vm_pager.h>
++#include <vm/vm_radix.h>
+ 
+ #include <dev/vmm/vmm_dev.h>
+ #include <dev/vmm/vmm_mem.h>
+ #include <dev/vmm/vmm_vm.h>
+ 
+ static void vm_free_memmap(struct vm *vm, int ident);
++static void vm_dirty_track_free(struct vm_mem_seg *seg);
++
++/*
++ * Live migration dirty page tracking.
++ *
++ * Guest writes are tracked through the hardware dirty bits of the nested
++ * page tables (and of any host mappings of guest memory, e.g. bhyve's own
++ * mapping used for device emulation): pmap_is_modified() and
++ * pmap_clear_modify() operate on all mappings of a page.
++ *
++ * Two cases are not covered by the pmap dirty bits and are handled here:
++ *
++ * - Writes done by vmm itself through the direct map (vm_gpa_hold() with
++ *   VM_PROT_WRITE, e.g. instruction emulation or guest page table A/D bit
++ *   updates).  These are recorded in the 'kdirty' bitmap.
++ *
++ * - Guest pages that are replaced by a different physical page (pageout
++ *   followed by pagein, or relocation).  The new page's pmap dirty state
++ *   does not reflect modifications made to the old one.  The last observed
++ *   physical frame of every page is remembered in 'pfn' and a change is
++ *   treated as a modification.  Pages that are not resident but have
++ *   swap backing are always reported as dirty.
++ */
++struct vm_dirty_track {
++	vm_pindex_t	npages;
++	uint32_t	*pfn;		/* last observed frame, 0 = none */
++	u_long		*kdirty;	/* written through vm_gpa_hold() */
++};
++
++static MALLOC_DEFINE(M_VMMDIRTY, "vmm_dirty", "vmm dirty page tracking");
++
++/*
++ * Number of in-flight vm_gpa_hold() mappings with write access, across all
++ * VMs.  While non-zero, collected 'kdirty' bits are left set so they are
++ * reported again by the next scan, since the write may not have landed yet.
++ */
++static volatile u_int vm_gpa_write_holds;
++
++#define	VM_GPA_COOKIE_WRITE	0x1UL
++#define	VM_DIRTY_LBITS		(sizeof(u_long) * NBBY)
+ 
+ int
+ vm_mem_init(struct vm_mem *mem, vm_offset_t lo, vm_offset_t hi)
+@@ -250,6 +294,7 @@ vm_free_memseg(struct vm *vm, int ident)
+ 
+ 	seg = &vm_mem(vm)->mem_segs[ident];
+ 	if (seg->object != NULL) {
++		vm_dirty_track_free(seg);
+ 		vm_object_deallocate(seg->object);
+ 		bzero(seg, sizeof(struct vm_mem_seg));
+ 	}
+@@ -449,6 +494,23 @@ _vm_gpa_hold(struct vm *vm, vm_paddr_t gpa, size_t len, int reqprot,
+ 
+ 	if (count == 1) {
+ 		*cookie = m;
++		if ((reqprot & VM_PROT_WRITE) != 0) {
++			struct vm_dirty_track *dt;
++			vm_pindex_t pidx;
++
++			atomic_add_int(&vm_gpa_write_holds, 1);
++			*cookie = (void *)((uintptr_t)m | VM_GPA_COOKIE_WRITE);
++			dt = atomic_load_ptr(
++			    &vm_mem(vm)->mem_segs[mm->segid].dirty);
++			if (dt != NULL) {
++				pidx = (mm->segoff + trunc_page(gpa) - mm->gpa)
++				    >> PAGE_SHIFT;
++				if (pidx < dt->npages)
++					atomic_set_long(
++					    &dt->kdirty[pidx / VM_DIRTY_LBITS],
++					    1UL << (pidx % VM_DIRTY_LBITS));
++			}
++		}
+ 		return ((void *)(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m)) + pageoff));
+ 	} else {
+ 		*cookie = NULL;
+@@ -483,7 +545,194 @@ vm_gpa_hold_global(struct vm *vm, vm_paddr_t gpa, size_t len, int reqprot,
+ void
+ vm_gpa_release(void *cookie)
+ {
+-	vm_page_t m = cookie;
++	vm_page_t m;
+ 
++	m = (vm_page_t)((uintptr_t)cookie & ~VM_GPA_COOKIE_WRITE);
+ 	vm_page_unwire(m, PQ_ACTIVE);
++	if (((uintptr_t)cookie & VM_GPA_COOKIE_WRITE) != 0)
++		atomic_subtract_rel_int(&vm_gpa_write_holds, 1);
++}
++
++static void
++vm_dirty_track_free(struct vm_mem_seg *seg)
++{
++	struct vm_dirty_track *dt;
++
++	dt = seg->dirty;
++	if (dt == NULL)
++		return;
++	seg->dirty = NULL;
++	free(dt->pfn, M_VMMDIRTY);
++	free(dt->kdirty, M_VMMDIRTY);
++	free(dt, M_VMMDIRTY);
++}
++
++static struct vm_dirty_track *
++vm_dirty_track_get(struct vm_mem_seg *seg)
++{
++	struct vm_dirty_track *dt;
++
++	dt = atomic_load_ptr(&seg->dirty);
++	if (dt != NULL)
++		return (dt);
++
++	dt = malloc(sizeof(*dt), M_VMMDIRTY, M_WAITOK | M_ZERO);
++	dt->npages = seg->len >> PAGE_SHIFT;
++	dt->pfn = malloc(dt->npages * sizeof(*dt->pfn), M_VMMDIRTY,
++	    M_WAITOK | M_ZERO);
++	dt->kdirty = malloc(howmany(dt->npages, VM_DIRTY_LBITS) *
++	    sizeof(u_long), M_VMMDIRTY, M_WAITOK | M_ZERO);
++	if (!atomic_cmpset_ptr((volatile uintptr_t *)&seg->dirty,
++	    (uintptr_t)NULL, (uintptr_t)dt)) {
++		free(dt->pfn, M_VMMDIRTY);
++		free(dt->kdirty, M_VMMDIRTY);
++		free(dt, M_VMMDIRTY);
++		dt = atomic_load_ptr(&seg->dirty);
++	}
++	return (dt);
++}
++
++/*
++ * Scan 'npages' pages of a memory segment, starting at page index 'pidx',
++ * and set bit 'bit + i' in 'bitmap' for every page that is dirty.
++ */
++static size_t
++vm_dirty_scan_seg(struct vm_mem_seg *seg, vm_pindex_t pidx, size_t npages,
++    uint64_t *bitmap, size_t bit, bool clear, bool all)
++{
++	struct pctrie_iter pages;
++	struct vm_dirty_track *dt;
++	vm_object_t obj;
++	vm_page_t m;
++	vm_pindex_t idx;
++	u_long *kw, kmask;
++	uint32_t pfn;
++	size_t i, ndirty;
++	bool dirty, swap;
++
++	dt = vm_dirty_track_get(seg);
++	obj = seg->object;
++	ndirty = 0;
++
++	VM_OBJECT_WLOCK(obj);
++	swap = (obj->flags & OBJ_SWAP) != 0;
++	vm_page_iter_init(&pages, obj);
++	for (i = 0; i < npages; i++) {
++		idx = pidx + i;
++		dirty = false;
++
++		m = vm_radix_iter_lookup(&pages, idx);
++		if (m == NULL) {
++			/*
++			 * A non-resident page has content only if it was
++			 * paged out.  It may have been modified before that.
++			 */
++			if (swap && vm_pager_has_page(obj, idx, NULL, NULL))
++				dirty = true;
++			if (clear)
++				dt->pfn[idx] = 0;
++		} else {
++			pfn = atop(VM_PAGE_TO_PHYS(m));
++			if (all || dt->pfn[idx] != pfn)
++				dirty = true;
++			if (vm_page_tryxbusy(m) == 0) {
++				/* Busy, so it may be changing: look again. */
++				dirty = true;
++				if (clear)
++					dt->pfn[idx] = 0;
++			} else {
++				if (pmap_is_modified(m)) {
++					dirty = true;
++					if (clear) {
++						/* Keep the pager's view. */
++						vm_page_dirty(m);
++						pmap_clear_modify(m);
++					}
++				}
++				if (clear)
++					dt->pfn[idx] = pfn;
++				vm_page_xunbusy(m);
++			}
++		}
++
++		kw = &dt->kdirty[idx / VM_DIRTY_LBITS];
++		kmask = 1UL << (idx % VM_DIRTY_LBITS);
++		if ((*kw & kmask) != 0) {
++			dirty = true;
++			if (clear) {
++				atomic_clear_long(kw, kmask);
++				/* A write may still be in progress. */
++				if (atomic_load_acq_int(&vm_gpa_write_holds) != 0)
++					atomic_set_long(kw, kmask);
++			}
++		}
++
++		if (dirty) {
++			bitmap[(bit + i) / 64] |= 1UL << ((bit + i) % 64);
++			ndirty++;
++		}
++	}
++	VM_OBJECT_WUNLOCK(obj);
++
++	return (ndirty);
++}
++
++int
++vm_get_dirty_bitmap(struct vm *vm, struct vm_dirty_bitmap *db)
++{
++	struct vm_mem *mem;
++	struct vm_mem_map *mm;
++	uint64_t *bitmap;
++	vm_paddr_t gpa, end;
++	size_t bitmap_len, npages, n, bit;
++	int error, i;
++	bool clear;
++
++	if ((db->gpa & PAGE_MASK) != 0 || (db->len & PAGE_MASK) != 0 ||
++	    db->len == 0 || db->len > VM_DIRTY_BITMAP_MAXLEN ||
++	    db->gpa + db->len < db->gpa)
++		return (EINVAL);
++	if ((db->flags & ~(VM_DIRTY_BITMAP_CLEAR | VM_DIRTY_BITMAP_ALL)) != 0)
++		return (EINVAL);
++
++	mem = vm_mem(vm);
++	vm_assert_memseg_locked(vm);
++	clear = (db->flags & VM_DIRTY_BITMAP_CLEAR) != 0;
++
++	npages = db->len >> PAGE_SHIFT;
++	bitmap_len = howmany(npages, 64) * sizeof(uint64_t);
++	bitmap = malloc(bitmap_len, M_VMMDIRTY, M_WAITOK | M_ZERO);
++
++	db->ndirty = 0;
++	gpa = db->gpa;
++	end = db->gpa + db->len;
++	while (gpa < end) {
++		/* Find the system memory mapping containing 'gpa'. */
++		mm = NULL;
++		for (i = 0; i < VM_MAX_MEMMAPS; i++) {
++			if (!sysmem_mapping(mem, i))
++				continue;
++			if (gpa >= mem->mem_maps[i].gpa &&
++			    gpa < mem->mem_maps[i].gpa + mem->mem_maps[i].len) {
++				mm = &mem->mem_maps[i];
++				break;
++			}
++		}
++		if (mm == NULL) {
++			/* Not backed by system memory, nothing to report. */
++			gpa += PAGE_SIZE;
++			continue;
++		}
++
++		n = (MIN(end, mm->gpa + mm->len) - gpa) >> PAGE_SHIFT;
++		bit = (gpa - db->gpa) >> PAGE_SHIFT;
++		db->ndirty += vm_dirty_scan_seg(&mem->mem_segs[mm->segid],
++		    (mm->segoff + gpa - mm->gpa) >> PAGE_SHIFT, n, bitmap,
++		    bit, clear, (db->flags & VM_DIRTY_BITMAP_ALL) != 0);
++		gpa += n << PAGE_SHIFT;
++	}
++
++	error = copyout(bitmap, db->bitmap, bitmap_len);
++	free(bitmap, M_VMMDIRTY);
++	return (error);
+ }
+diff --git a/sys/dev/vmm/vmm_mem.h b/sys/dev/vmm/vmm_mem.h
+index 64bb29352..22d1ebcec 100644
+--- a/sys/dev/vmm/vmm_mem.h
++++ b/sys/dev/vmm/vmm_mem.h
+@@ -37,14 +37,18 @@ enum {
+ struct domainset;
+ struct vcpu;
+ struct vm;
++struct vm_dirty_bitmap;
+ struct vm_guest_paging;
+ struct vm_object;
+ struct vmspace;
+ 
++struct vm_dirty_track;
++
+ struct vm_mem_seg {
+ 	size_t	len;
+ 	bool	sysmem;
+ 	struct vm_object *object;
++	struct vm_dirty_track *dirty;	/* live migration dirty tracking */
+ };
+ 
+ struct vm_mem_map {
+@@ -101,6 +105,7 @@ void *vm_gpa_hold_global(struct vm *vm, vm_paddr_t gpa, size_t len,
+     int prot, void **cookie);
+ void vm_gpa_release(void *cookie);
+ bool vm_mem_allocated(struct vcpu *vcpu, vm_paddr_t gpa);
++int vm_get_dirty_bitmap(struct vm *vm, struct vm_dirty_bitmap *db);
+ 
+ int vm_gla2gpa_nofault(struct vcpu *vcpu, struct vm_guest_paging *paging,
+     uint64_t gla, int prot, uint64_t *gpa, int *is_fault);
+diff --git a/usr.sbin/bhyve/Makefile b/usr.sbin/bhyve/Makefile
+index 25fb71b57..b3bb33b4a 100644
+--- a/usr.sbin/bhyve/Makefile
++++ b/usr.sbin/bhyve/Makefile
+@@ -72,7 +72,8 @@ SRCS=	\
+ 	vmgenc.c
+ 
+ .if ${MK_BHYVE_SNAPSHOT} != "no"
+-SRCS+=	snapshot.c
++SRCS+=	migration.c	\
++	snapshot.c
+ .endif
+ 
+ .include "${MACHINE_CPUARCH}/Makefile.inc"
+diff --git a/usr.sbin/bhyve/amd64/bhyverun_machdep.c b/usr.sbin/bhyve/amd64/bhyverun_machdep.c
+index dad8f1e52..560c45c88 100644
+--- a/usr.sbin/bhyve/amd64/bhyverun_machdep.c
++++ b/usr.sbin/bhyve/amd64/bhyverun_machdep.c
+@@ -78,7 +78,8 @@ bhyve_usage(int code)
+ 	    "Usage: %s [-aCDeHhPSuWwxY]\n"
+ 	    "       %*s [-c [[cpus=]numcpus][,sockets=n][,cores=n][,threads=n]]\n"
+ 	    "       %*s [-G port] [-k config_file] [-l lpc] [-m mem] [-o var=value]\n"
+-	    "       %*s [-p vcpu:hostcpu] [-r file] [-s pci] [-U uuid] vmname\n"
++	    "       %*s [-p vcpu:hostcpu] [-R [addr:]port] [-r file] [-s pci]\n"
++	    "       %*s [-U uuid] vmname\n"
+ 	    "       -a: local apic is in xAPIC mode (deprecated)\n"
+ 	    "       -C: include guest memory in core file\n"
+ 	    "       -c: number of CPUs and/or topology specification\n"
+@@ -96,6 +97,7 @@ bhyve_usage(int code)
+ 	    "       -P: vmexit from the guest on pause\n"
+ 	    "       -p: pin 'vcpu' to 'hostcpu'\n"
+ #ifdef BHYVE_SNAPSHOT
++	    "       -R: [address:]port to receive a live migration on\n"
+ 	    "       -r: path to checkpoint file\n"
+ #endif
+ 	    "       -S: guest memory cannot be swapped\n"
+@@ -107,7 +109,7 @@ bhyve_usage(int code)
+ 	    "       -x: local APIC is in x2APIC mode\n"
+ 	    "       -Y: disable MPtable generation\n",
+ 	    progname, (int)strlen(progname), "", (int)strlen(progname), "",
+-	    (int)strlen(progname), "");
++	    (int)strlen(progname), "", (int)strlen(progname), "");
+ 	exit(code);
+ }
+ 
+@@ -118,7 +120,7 @@ bhyve_optparse(int argc, char **argv)
+ 	int c;
+ 
+ #ifdef BHYVE_SNAPSHOT
+-	optstr = "aehuwxACDHIPSWYk:f:o:p:G:c:s:m:n:l:K:U:r:";
++	optstr = "aehuwxACDHIPSWYk:f:o:p:G:c:s:m:n:l:K:U:r:R:";
+ #else
+ 	optstr = "aehuwxACDHIPSWYk:f:o:p:G:c:s:m:n:l:K:U:";
+ #endif
+@@ -180,6 +182,9 @@ bhyve_optparse(int argc, char **argv)
+ 		case 'r':
+ 			restore_file = optarg;
+ 			break;
++		case 'R':
++			migrate_listen = optarg;
++			break;
+ #endif
+ 		case 's':
+ 			if (strncmp(optarg, "help", strlen(optarg)) == 0) {
+diff --git a/usr.sbin/bhyve/bhyverun.c b/usr.sbin/bhyve/bhyverun.c
+index bfc0b949a..71d05578f 100644
+--- a/usr.sbin/bhyve/bhyverun.c
++++ b/usr.sbin/bhyve/bhyverun.c
+@@ -90,6 +90,7 @@
+ #endif
+ #include "qemu_fwcfg.h"
+ #ifdef BHYVE_SNAPSHOT
++#include "migration.h"
+ #include "snapshot.h"
+ #endif
+ #include "tpm_device.h"
+@@ -106,6 +107,7 @@ int raw_stdio = 0;
+ 
+ #ifdef BHYVE_SNAPSHOT
+ char *restore_file;
++char *migrate_listen;
+ #endif
+ 
+ static const int BSP = 0;
+@@ -688,9 +690,15 @@ do_open(const char *vmname)
+ {
+ 	struct vmctx *ctx;
+ 	int error;
+-	bool romboot;
++	bool romboot, create;
+ 
+ 	romboot = bootrom_boot();
++	create = romboot;
++#ifdef BHYVE_SNAPSHOT
++	/* The guest state comes from a checkpoint or an incoming migration. */
++	if (restore_file != NULL || migrate_listen != NULL)
++		create = true;
++#endif
+ 
+ 	/*
+ 	 * If we don't have a boot ROM, the guest context must have been
+@@ -700,7 +708,7 @@ do_open(const char *vmname)
+ 	if (ctx == NULL) {
+ 		if (errno != ENOENT)
+ 			err(4, "vm_openf");
+-		if (!romboot)
++		if (!create)
+ 			errx(4, "no bootrom was configured");
+ 		ctx = vm_openf(vmname, VMMAPI_OPEN_CREATE);
+ 		if (ctx == NULL)
+@@ -942,7 +950,12 @@ main(int argc, char *argv[])
+ 		bhyve_start_vcpu(vcpu_info[vcpuid].vcpu, vcpuid == BSP);
+ 
+ #ifdef BHYVE_SNAPSHOT
+-	if (restore_file != NULL) {
++	if (migrate_listen != NULL) {
++		if (migrate_receive(ctx, migrate_listen) != 0) {
++			EPRINTLN("Incoming migration failed.");
++			exit(4);
++		}
++	} else if (restore_file != NULL) {
+ 		FPRINTLN(stdout, "Pausing pci devs...");
+ 		if (vm_pause_devices() != 0) {
+ 			EPRINTLN("Failed to pause PCI device state.");
+@@ -1002,13 +1015,16 @@ main(int argc, char *argv[])
+ #endif
+ 
+ #ifdef BHYVE_SNAPSHOT
+-	if (restore_file != NULL) {
+-		destroy_restore_state(&rstate);
++	if (restore_file != NULL || migrate_listen != NULL) {
++		if (restore_file != NULL)
++			destroy_restore_state(&rstate);
+ 		if (vm_restore_time(ctx) < 0)
+ 			err(EX_OSERR, "Unable to restore time");
+ 
+ 		for (int vcpuid = 0; vcpuid < guest_ncpus; vcpuid++)
+ 			vm_resume_cpu(vcpu_info[vcpuid].vcpu);
++		if (migrate_listen != NULL)
++			migrate_receive_finish();
+ 	} else
+ #endif
+ 		vm_resume_cpu(bsp);
+diff --git a/usr.sbin/bhyve/bhyverun.h b/usr.sbin/bhyve/bhyverun.h
+index 0a7bbd72a..7f1c6deba 100644
+--- a/usr.sbin/bhyve/bhyverun.h
++++ b/usr.sbin/bhyve/bhyverun.h
+@@ -39,6 +39,7 @@ extern uint16_t cpu_cores, cpu_sockets, cpu_threads;
+ 
+ #ifdef BHYVE_SNAPSHOT
+ extern char *restore_file;
++extern char *migrate_listen;
+ #endif
+ 
+ struct vcpu;
+diff --git a/usr.sbin/bhyve/ipc.h b/usr.sbin/bhyve/ipc.h
+index d7a3a173e..7edb67245 100644
+--- a/usr.sbin/bhyve/ipc.h
++++ b/usr.sbin/bhyve/ipc.h
+@@ -35,7 +35,8 @@
+ 
+ struct ipc_command {
+ 	const char *name;
+-	int (*handler)(struct vmctx *ctx, const nvlist_t *nvl);
++	/* 'fd' is the control connection, handlers may reply on it. */
++	int (*handler)(struct vmctx *ctx, const nvlist_t *nvl, int fd);
+ };
+ 
+ #define IPC_COMMAND(set, name, function)			\
+diff --git a/usr.sbin/bhyve/migration.c b/usr.sbin/bhyve/migration.c
+new file mode 100644
+index 000000000..047e87d5b
+--- /dev/null
++++ b/usr.sbin/bhyve/migration.c
+@@ -0,0 +1,1021 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 Florian Paul Azim Hoberg (@gyptazy) <gyptazy@gyptazy.com>
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * Live migration of a running guest to another host.
++ *
++ * The destination bhyve is started with the same configuration as the
++ * source plus "-R [address:]port".  It sets up the VM and its devices and
++ * then waits for a connection instead of booting the guest.
++ *
++ * The migration is started on the source with
++ * "bhyvectl --vm=<name> --migrate=<host>[:<port>]".  bhyvectl opens the TCP
++ * connection and passes it to bhyve over the control socket, so bhyve does
++ * not need network access in its capability mode sandbox.
++ *
++ * Protocol (all messages start with struct mig_hdr):
++ *
++ *   src -> dst  HELLO	 VM geometry, checked against the destination
++ *   dst -> src  STATUS	 accept or refuse
++ *   src -> dst  PAGES	 guest pages, repeated; while the guest is running
++ *			 (pre-copy rounds, using the kernel dirty page log)
++ *			 and once more after the vCPUs and devices are paused
++ *   src -> dst  STATE	 kernel and device state (snapshot format)
++ *   dst -> src  STATUS	 state restored, ready to run
++ *   src -> dst  GO	 commit: the source will never run the guest again
++ *   dst -> src  STATUS	 vCPUs resumed on the destination
++ *
++ * Until GO is sent the source can abort and resume the guest locally.  If
++ * the destination does not receive GO it exits without running the guest,
++ * so the guest never runs on both hosts.
++ */
++
++#include <sys/param.h>
++#ifndef WITHOUT_CAPSICUM
++#include <sys/capsicum.h>
++#endif
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
++
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++
++#include <machine/vmm.h>
++#include <machine/vmm_dev.h>
++#include <machine/vmm_snapshot.h>
++
++#include <assert.h>
++#include <err.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <netdb.h>
++#include <stdarg.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sysexits.h>
++#include <time.h>
++#include <unistd.h>
++#include <vmmapi.h>
++
++#include "bhyverun.h"
++#include "debug.h"
++#include "ipc.h"
++#include "migration.h"
++#include "snapshot.h"
++
++#define	MIG_MAGIC	0x47494d4556594842ULL	/* "BHYVEMIG" */
++#define	MIG_VERSION	1
++#define	MIG_BATCH	512			/* pages per PAGES message */
++#define	MIG_STATE_MAX	(256UL * 1024 * 1024)	/* max. device state size */
++
++enum mig_msg_type {
++	MIG_MSG_HELLO = 1,
++	MIG_MSG_STATUS,
++	MIG_MSG_PAGES,
++	MIG_MSG_STATE,
++	MIG_MSG_GO,
++	MIG_MSG_ABORT,
++};
++
++struct mig_hdr {
++	uint32_t	type;
++	uint32_t	pad;
++	uint64_t	len;		/* payload length */
++};
++
++struct mig_hello {
++	uint64_t	magic;
++	uint32_t	version;
++	uint32_t	pagesize;
++	uint32_t	ncpus;
++	uint32_t	pad;
++	uint64_t	lowmem;
++	uint64_t	highmem;
++	char		vmname[64];
++};
++
++struct mig_status {
++	int32_t		error;
++	uint32_t	pad;
++	char		msg[248];
++};
++
++struct mig_region {
++	vm_paddr_t	gpa;
++	size_t		len;
++	size_t		npages;
++	uint64_t	*bitmap;	/* pages to send */
++	uint64_t	*scan;		/* scratch for the kernel dirty log */
++};
++
++struct mig_opts {
++	bool		live;
++	unsigned	max_rounds;
++	unsigned	downtime_ms;
++};
++
++struct mig_stats {
++	unsigned	rounds;
++	uint64_t	pages;		/* pages sent in total */
++	uint64_t	bytes;		/* bytes sent in total */
++	uint64_t	final_pages;	/* pages sent with the guest paused */
++	double		total_ms;
++	double		downtime_ms;
++	double		mbps;		/* last measured throughput, MB/s */
++};
++
++extern int guest_ncpus;
++
++/* Destination connection, kept open until the vCPUs are resumed. */
++static int mig_recv_fd = -1;
++
++static double
++mig_now_ms(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (ts.tv_sec * 1e3 + ts.tv_nsec / 1e6);
++}
++
++static int
++mig_read_full(int fd, void *buf, size_t len)
++{
++	ssize_t n;
++
++	while (len > 0) {
++		n = read(fd, buf, len);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			return (-1);
++		}
++		if (n == 0) {
++			errno = ECONNRESET;
++			return (-1);
++		}
++		buf = (char *)buf + n;
++		len -= n;
++	}
++	return (0);
++}
++
++static int
++mig_writev_full(int fd, struct iovec *iov, int iovcnt)
++{
++	ssize_t n;
++
++	while (iovcnt > 0) {
++		n = writev(fd, iov, MIN(iovcnt, IOV_MAX));
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			return (-1);
++		}
++		while (iovcnt > 0 && (size_t)n >= iov->iov_len) {
++			n -= iov->iov_len;
++			iov++;
++			iovcnt--;
++		}
++		if (iovcnt > 0) {
++			iov->iov_base = (char *)iov->iov_base + n;
++			iov->iov_len -= n;
++		}
++	}
++	return (0);
++}
++
++static int
++mig_send_msg(int fd, uint32_t type, const void *payload, size_t len)
++{
++	struct mig_hdr hdr = { .type = type, .len = len };
++	struct iovec iov[2] = {
++		{ .iov_base = &hdr, .iov_len = sizeof(hdr) },
++		{ .iov_base = __DECONST(void *, payload), .iov_len = len },
++	};
++
++	return (mig_writev_full(fd, iov, len > 0 ? 2 : 1));
++}
++
++static int
++mig_send_status(int fd, int error, const char *fmt, ...)
++{
++	struct mig_status st;
++	va_list ap;
++
++	memset(&st, 0, sizeof(st));
++	st.error = error;
++	if (fmt != NULL) {
++		va_start(ap, fmt);
++		vsnprintf(st.msg, sizeof(st.msg), fmt, ap);
++		va_end(ap);
++	}
++	return (mig_send_msg(fd, MIG_MSG_STATUS, &st, sizeof(st)));
++}
++
++static int
++mig_recv_hdr(int fd, struct mig_hdr *hdr)
++{
++	return (mig_read_full(fd, hdr, sizeof(*hdr)));
++}
++
++/*
++ * Receive a STATUS message.  Returns the remote error code, or -1 if the
++ * connection failed or the peer sent something else.
++ */
++static int
++mig_recv_status(int fd, char *msg, size_t msglen)
++{
++	struct mig_hdr hdr;
++	struct mig_status st;
++
++	if (mig_recv_hdr(fd, &hdr) != 0) {
++		snprintf(msg, msglen, "connection lost: %s", strerror(errno));
++		return (-1);
++	}
++	if (hdr.type != MIG_MSG_STATUS || hdr.len != sizeof(st)) {
++		snprintf(msg, msglen, "protocol error: unexpected message %u",
++		    hdr.type);
++		return (-1);
++	}
++	if (mig_read_full(fd, &st, sizeof(st)) != 0) {
++		snprintf(msg, msglen, "connection lost: %s", strerror(errno));
++		return (-1);
++	}
++	st.msg[sizeof(st.msg) - 1] = '\0';
++	strlcpy(msg, st.msg, msglen);
++	return (st.error);
++}
++
++static void
++mig_setup_socket(int fd)
++{
++	int one = 1;
++
++	/*
++	 * A peer going away must not kill bhyve with SIGPIPE: on the source
++	 * the guest still has to be resumed.
++	 */
++	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++	(void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++}
++
++/*
++ * Source side.
++ */
++
++static int
++mig_regions_init(struct vmctx *ctx, struct mig_region *r)
++{
++	size_t words;
++
++	memset(r, 0, 2 * sizeof(*r));
++	r[0].gpa = 0;
++	r[0].len = vm_get_lowmem_size(ctx);
++	r[1].gpa = vm_get_highmem_base(ctx);
++	r[1].len = vm_get_highmem_size(ctx);
++	for (int i = 0; i < 2; i++) {
++		r[i].npages = r[i].len / PAGE_SIZE;
++		if (r[i].npages == 0)
++			continue;
++		words = howmany(r[i].npages, 64);
++		r[i].bitmap = calloc(words, sizeof(uint64_t));
++		r[i].scan = calloc(words, sizeof(uint64_t));
++		if (r[i].bitmap == NULL || r[i].scan == NULL)
++			return (ENOMEM);
++	}
++	return (0);
++}
++
++static void
++mig_regions_free(struct mig_region *r)
++{
++	for (int i = 0; i < 2; i++) {
++		free(r[i].bitmap);
++		free(r[i].scan);
++	}
++}
++
++/*
++ * Merge the kernel's dirty page log into the per-region send bitmaps.
++ * Returns the number of pages pending, or -1 on error.
++ */
++static ssize_t
++mig_scan_dirty(struct vmctx *ctx, struct mig_region *r, int flags)
++{
++	size_t pending, ndirty;
++
++	pending = 0;
++	for (int i = 0; i < 2; i++) {
++		if (r[i].npages == 0)
++			continue;
++		if (vm_get_dirty_bitmap(ctx, r[i].gpa, r[i].len, r[i].scan,
++		    flags, &ndirty) != 0)
++			return (-1);
++		for (size_t w = 0; w < howmany(r[i].npages, 64); w++) {
++			r[i].bitmap[w] |= r[i].scan[w];
++			pending += __builtin_popcountll(r[i].bitmap[w]);
++		}
++	}
++	return (pending);
++}
++
++/*
++ * Send a batch of pages.  Physically contiguous runs of pages are sent
++ * with a single iovec.
++ */
++static int
++mig_flush_batch(int fd, struct vmctx *ctx, uint64_t *gpas, size_t n,
++    struct mig_stats *stats)
++{
++	struct iovec iov[3 + MIG_BATCH];
++	struct mig_hdr hdr;
++	uint64_t count;
++	char *hva;
++	int iovcnt;
++
++	if (n == 0)
++		return (0);
++
++	count = n;
++	hdr.type = MIG_MSG_PAGES;
++	hdr.pad = 0;
++	hdr.len = sizeof(count) + n * sizeof(uint64_t) + n * PAGE_SIZE;
++	iov[0].iov_base = &hdr;
++	iov[0].iov_len = sizeof(hdr);
++	iov[1].iov_base = &count;
++	iov[1].iov_len = sizeof(count);
++	iov[2].iov_base = gpas;
++	iov[2].iov_len = n * sizeof(uint64_t);
++	iovcnt = 3;
++	for (size_t i = 0; i < n; i++) {
++		hva = vm_map_gpa(ctx, gpas[i], PAGE_SIZE);
++		if (hva == NULL) {
++			EPRINTLN("migration: cannot map gpa %#lx", gpas[i]);
++			errno = EFAULT;
++			return (-1);
++		}
++		if (iovcnt > 3 && (char *)iov[iovcnt - 1].iov_base +
++		    iov[iovcnt - 1].iov_len == hva) {
++			iov[iovcnt - 1].iov_len += PAGE_SIZE;
++		} else {
++			iov[iovcnt].iov_base = hva;
++			iov[iovcnt].iov_len = PAGE_SIZE;
++			iovcnt++;
++		}
++	}
++	if (mig_writev_full(fd, iov, iovcnt) != 0)
++		return (-1);
++
++	stats->pages += n;
++	stats->bytes += sizeof(hdr) + hdr.len;
++	return (0);
++}
++
++/* Send every page marked in the regions' bitmaps and clear the bitmaps. */
++static int
++mig_send_pending(int fd, struct vmctx *ctx, struct mig_region *r,
++    struct mig_stats *stats)
++{
++	uint64_t gpas[MIG_BATCH], word;
++	size_t n;
++	int bit;
++
++	n = 0;
++	for (int i = 0; i < 2; i++) {
++		for (size_t w = 0; w < howmany(r[i].npages, 64); w++) {
++			word = r[i].bitmap[w];
++			r[i].bitmap[w] = 0;
++			while (word != 0) {
++				bit = __builtin_ctzll(word);
++				word &= word - 1;
++				gpas[n++] = r[i].gpa +
++				    (w * 64 + bit) * (vm_paddr_t)PAGE_SIZE;
++				if (n == MIG_BATCH) {
++					if (mig_flush_batch(fd, ctx, gpas, n,
++					    stats) != 0)
++						return (-1);
++					n = 0;
++				}
++			}
++		}
++	}
++	return (mig_flush_batch(fd, ctx, gpas, n, stats));
++}
++
++static int
++mig_send_state(int fd, struct vmctx *ctx, size_t memsz,
++    struct mig_stats *stats)
++{
++	struct mig_hdr hdr;
++	struct iovec iov[4];
++	uint64_t lens[2];
++	FILE *meta_file;
++	char *meta;
++	size_t meta_len;
++	void *kdata;
++	off_t kdata_len;
++	int kdata_fd, error;
++
++	meta = NULL;
++	meta_len = 0;
++	kdata = MAP_FAILED;
++	kdata_len = 0;
++	error = -1;
++
++	/*
++	 * The snapshot code writes device data to a seekable descriptor.  Use
++	 * an anonymous shared memory object; writes do not extend those, so
++	 * give it a (sparse) size up front.
++	 */
++	kdata_fd = shm_open(SHM_ANON, O_RDWR, 0600);
++	if (kdata_fd < 0) {
++		EPRINTLN("migration: shm_open: %s", strerror(errno));
++		return (-1);
++	}
++	if (ftruncate(kdata_fd, MIG_STATE_MAX) != 0) {
++		EPRINTLN("migration: ftruncate: %s", strerror(errno));
++		close(kdata_fd);
++		return (-1);
++	}
++	meta_file = open_memstream(&meta, &meta_len);
++	if (meta_file == NULL) {
++		EPRINTLN("migration: open_memstream: %s", strerror(errno));
++		goto done;
++	}
++	if (vm_save_state(ctx, kdata_fd, meta_file, memsz) != 0) {
++		EPRINTLN("migration: failed to save device state");
++		fclose(meta_file);
++		goto done;
++	}
++	if (fclose(meta_file) != 0)
++		goto done;
++
++	kdata_len = lseek(kdata_fd, 0, SEEK_CUR);
++	if (kdata_len <= 0)
++		goto done;
++	kdata = mmap(NULL, kdata_len, PROT_READ, MAP_SHARED, kdata_fd, 0);
++	if (kdata == MAP_FAILED)
++		goto done;
++
++	lens[0] = meta_len;
++	lens[1] = kdata_len;
++	hdr.type = MIG_MSG_STATE;
++	hdr.pad = 0;
++	hdr.len = sizeof(lens) + meta_len + kdata_len;
++	iov[0] = (struct iovec){ &hdr, sizeof(hdr) };
++	iov[1] = (struct iovec){ lens, sizeof(lens) };
++	iov[2] = (struct iovec){ meta, meta_len };
++	iov[3] = (struct iovec){ kdata, kdata_len };
++	if (mig_writev_full(fd, iov, nitems(iov)) != 0) {
++		EPRINTLN("migration: sending state: %s", strerror(errno));
++		goto done;
++	}
++	stats->bytes += sizeof(hdr) + hdr.len;
++	error = 0;
++done:
++	if (kdata != MAP_FAILED)
++		munmap(kdata, kdata_len);
++	free(meta);
++	close(kdata_fd);
++	return (error);
++}
++
++static int
++migrate_send(struct vmctx *ctx, int fd, const struct mig_opts *opts,
++    struct mig_stats *stats, char *msg, size_t msglen)
++{
++	struct mig_region regions[2];
++	struct mig_hello hello;
++	double t_start, t_round, t_pause, elapsed;
++	uint64_t round_bytes;
++	ssize_t pending, threshold, prev;
++	unsigned stalled;
++	int error, flags;
++	bool paused, committed;
++
++	memset(stats, 0, sizeof(*stats));
++	paused = committed = false;
++	t_start = mig_now_ms();
++	mig_setup_socket(fd);
++
++	error = mig_regions_init(ctx, regions);
++	if (error != 0) {
++		snprintf(msg, msglen, "out of memory");
++		goto fail;
++	}
++
++	/* Handshake. */
++	memset(&hello, 0, sizeof(hello));
++	hello.magic = MIG_MAGIC;
++	hello.version = MIG_VERSION;
++	hello.pagesize = PAGE_SIZE;
++	hello.ncpus = guest_ncpus;
++	hello.lowmem = regions[0].len;
++	hello.highmem = regions[1].len;
++	strlcpy(hello.vmname, vm_get_name(ctx), sizeof(hello.vmname));
++	if (mig_send_msg(fd, MIG_MSG_HELLO, &hello, sizeof(hello)) != 0) {
++		snprintf(msg, msglen, "send: %s", strerror(errno));
++		goto fail;
++	}
++	if (mig_recv_status(fd, msg, msglen) != 0)
++		goto fail;
++	EPRINTLN("migration: destination accepted: %ju MB guest memory, "
++	    "%d vCPUs", (uintmax_t)(hello.lowmem + hello.highmem) >> 20,
++	    guest_ncpus);
++
++	/*
++	 * Pre-copy: send all memory, then repeatedly what the guest dirtied
++	 * in the meantime, until the remainder can be sent within the
++	 * downtime target.  The first scan restarts dirty tracking and
++	 * reports every page that has content.
++	 */
++	flags = VM_DIRTY_BITMAP_CLEAR | VM_DIRTY_BITMAP_ALL;
++	threshold = 0;
++	prev = -1;
++	stalled = 0;
++	while (opts->live) {
++		pending = mig_scan_dirty(ctx, regions, flags);
++		if (pending < 0) {
++			snprintf(msg, msglen, "dirty page scan: %s",
++			    strerror(errno));
++			goto fail;
++		}
++		flags = VM_DIRTY_BITMAP_CLEAR;
++		/* Give up on converging if the dirty set stops shrinking. */
++		if (prev >= 0 && pending >= prev)
++			stalled++;
++		if (stats->rounds > 0 && (pending <= threshold ||
++		    stats->rounds >= opts->max_rounds || stalled >= 3)) {
++			EPRINTLN("migration: %zd pages dirty, stopping pre-copy "
++			    "(%s)", pending, pending <= threshold ?
++			    "fits the downtime target" :
++			    stalled >= 3 ? "dirty set does not shrink" :
++			    "max. rounds reached");
++			break;
++		}
++		EPRINTLN("migration: round %u: %zd pages to send (%s, "
++		    "target <= %zd pages)", stats->rounds + 1, pending,
++		    stats->rounds == 0 ? "all memory in use" :
++		    "dirtied during the previous round", threshold);
++
++		t_round = mig_now_ms();
++		round_bytes = stats->bytes;
++		if (mig_send_pending(fd, ctx, regions, stats) != 0) {
++			snprintf(msg, msglen, "send: %s", strerror(errno));
++			goto fail;
++		}
++		elapsed = MAX(mig_now_ms() - t_round, 1.0);
++		stats->mbps = (stats->bytes - round_bytes) / elapsed / 1e3;
++		threshold = (ssize_t)(stats->mbps * 1e3 * opts->downtime_ms /
++		    PAGE_SIZE);
++		stats->rounds++;
++		EPRINTLN("migration: round %u: sent %zd pages in %.0f ms "
++		    "(%.1f MB/s)", stats->rounds, pending, elapsed,
++		    stats->mbps);
++		prev = pending;
++	}
++
++	/* Stop and copy the remainder. */
++	t_pause = mig_now_ms();
++	EPRINTLN("migration: pausing vCPUs and devices (guest stops here)");
++	vm_vcpu_pause(ctx);
++	paused = true;
++	if (vm_pause_devices() != 0) {
++		snprintf(msg, msglen, "failed to pause devices");
++		goto fail;
++	}
++	EPRINTLN("migration: +%.1f ms guest paused, block I/O drained",
++	    mig_now_ms() - t_pause);
++	pending = mig_scan_dirty(ctx, regions, flags);
++	if (pending < 0) {
++		snprintf(msg, msglen, "dirty page scan: %s", strerror(errno));
++		goto fail;
++	}
++	stats->final_pages = pending;
++	if (mig_send_pending(fd, ctx, regions, stats) != 0) {
++		snprintf(msg, msglen, "send: %s", strerror(errno));
++		goto fail;
++	}
++	EPRINTLN("migration: +%.1f ms final copy of %zd pages sent",
++	    mig_now_ms() - t_pause, pending);
++	round_bytes = stats->bytes;
++	if (mig_send_state(fd, ctx, regions[0].len + regions[1].len,
++	    stats) != 0) {
++		snprintf(msg, msglen, "failed to send device state");
++		goto fail;
++	}
++	EPRINTLN("migration: +%.1f ms vCPU/device state sent (%ju KB)",
++	    mig_now_ms() - t_pause, (uintmax_t)(stats->bytes - round_bytes)
++	    >> 10);
++
++	/* Wait for the destination to have restored everything. */
++	if (mig_recv_status(fd, msg, msglen) != 0)
++		goto fail;
++	EPRINTLN("migration: +%.1f ms destination restored the state, "
++	    "sending GO (commit point)", mig_now_ms() - t_pause);
++
++	/* Commit.  From here on the guest belongs to the destination. */
++	if (mig_send_msg(fd, MIG_MSG_GO, NULL, 0) != 0) {
++		snprintf(msg, msglen, "send: %s", strerror(errno));
++		goto fail;
++	}
++	committed = true;
++	if (mig_recv_status(fd, msg, msglen) != 0) {
++		/* Too late to back out, the destination may be running. */
++		EPRINTLN("migration: no confirmation from destination: %s",
++		    msg);
++	}
++	stats->downtime_ms = mig_now_ms() - t_pause;
++	EPRINTLN("migration: +%.1f ms guest running on the destination",
++	    stats->downtime_ms);
++	stats->total_ms = mig_now_ms() - t_start;
++	snprintf(msg, msglen, "migration completed");
++	mig_regions_free(regions);
++	return (0);
++
++fail:
++	assert(!committed);
++	EPRINTLN("migration: aborted: %s", msg);
++	(void)mig_send_msg(fd, MIG_MSG_ABORT, NULL, 0);
++	if (paused) {
++		if (vm_resume_devices() != 0)
++			EPRINTLN("migration: failed to resume devices");
++		vm_vcpu_resume(ctx);
++	}
++	mig_regions_free(regions);
++	return (-1);
++}
++
++static int
++vm_do_migrate(struct vmctx *ctx, const nvlist_t *nvl, int reply_fd)
++{
++	struct mig_opts opts;
++	struct mig_stats stats;
++	nvlist_t *reply;
++	char msg[256];
++	int error, fd;
++
++	if (!nvlist_exists_descriptor(nvl, "socket"))
++		return (EINVAL);
++	fd = nvlist_get_descriptor(nvl, "socket");
++
++	opts.live = !nvlist_exists_bool(nvl, "live") ||
++	    nvlist_get_bool(nvl, "live");
++	opts.max_rounds = nvlist_exists_number(nvl, "max_rounds") ?
++	    nvlist_get_number(nvl, "max_rounds") :
++	    MIGRATION_DEFAULT_MAX_ROUNDS;
++	opts.downtime_ms = nvlist_exists_number(nvl, "downtime_ms") ?
++	    nvlist_get_number(nvl, "downtime_ms") :
++	    MIGRATION_DEFAULT_DOWNTIME_MS;
++
++	EPRINTLN("migration: starting %s migration", opts.live ? "live" :
++	    "stop-and-copy");
++	memset(msg, 0, sizeof(msg));
++	error = migrate_send(ctx, fd, &opts, &stats, msg, sizeof(msg));
++
++	/* bhyvectl may have gone away; that must not kill the guest. */
++	mig_setup_socket(reply_fd);
++	reply = nvlist_create(0);
++	nvlist_add_number(reply, "error", error == 0 ? 0 : EIO);
++	nvlist_add_string(reply, "message", msg);
++	nvlist_add_number(reply, "rounds", stats.rounds);
++	nvlist_add_number(reply, "pages", stats.pages);
++	nvlist_add_number(reply, "bytes", stats.bytes);
++	nvlist_add_number(reply, "final_pages", stats.final_pages);
++	nvlist_add_number(reply, "total_us", stats.total_ms * 1000);
++	nvlist_add_number(reply, "downtime_us", stats.downtime_ms * 1000);
++	if (nvlist_send(reply_fd, reply) != 0)
++		EPRINTLN("migration: cannot reply to bhyvectl: %s",
++		    strerror(errno));
++	nvlist_destroy(reply);
++
++	if (error != 0)
++		return (error);
++
++	EPRINTLN("migration: completed in %.0f ms, downtime %.0f ms, "
++	    "%ju pages in %u rounds", stats.total_ms, stats.downtime_ms,
++	    (uintmax_t)stats.pages, stats.rounds);
++	vm_destroy(ctx);
++	exit(5);
++}
++IPC_COMMAND(ipc_cmd_set, migrate, vm_do_migrate);
++
++/*
++ * Destination side.
++ */
++
++static int
++mig_listen_accept(const char *listen_addr)
++{
++	struct addrinfo hints, *res, *ai;
++	char *host, *port, *buf;
++	int error, fd, s, one;
++
++	buf = strdup(listen_addr);
++	if (buf == NULL)
++		return (-1);
++	/* "[addr:]port", the address may be a bracketed IPv6 address. */
++	port = strrchr(buf, ':');
++	if (port != NULL) {
++		*port++ = '\0';
++		host = buf;
++		if (host[0] == '[' && host[strlen(host) - 1] == ']') {
++			host[strlen(host) - 1] = '\0';
++			host++;
++		}
++		if (host[0] == '\0')
++			host = NULL;
++	} else {
++		port = buf;
++		host = NULL;
++	}
++
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_family = AF_UNSPEC;
++	hints.ai_socktype = SOCK_STREAM;
++	hints.ai_flags = AI_PASSIVE;
++	error = getaddrinfo(host, port, &hints, &res);
++	if (error != 0) {
++		EPRINTLN("migration: %s: %s", listen_addr,
++		    gai_strerror(error));
++		free(buf);
++		return (-1);
++	}
++
++	s = -1;
++	for (ai = res; ai != NULL; ai = ai->ai_next) {
++		s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
++		if (s < 0)
++			continue;
++		one = 1;
++		setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++		if (bind(s, ai->ai_addr, ai->ai_addrlen) == 0 &&
++		    listen(s, 1) == 0)
++			break;
++		close(s);
++		s = -1;
++	}
++	freeaddrinfo(res);
++	free(buf);
++	if (s < 0) {
++		EPRINTLN("migration: cannot listen on %s: %s", listen_addr,
++		    strerror(errno));
++		return (-1);
++	}
++
++	EPRINTLN("migration: waiting for incoming migration on %s",
++	    listen_addr);
++	do {
++		fd = accept(s, NULL, NULL);
++	} while (fd < 0 && errno == EINTR);
++	close(s);
++	if (fd < 0)
++		EPRINTLN("migration: accept: %s", strerror(errno));
++	return (fd);
++}
++
++static int
++mig_recv_pages(int fd, struct vmctx *ctx, uint64_t len, uint64_t *npages)
++{
++	static uint64_t gpas[MIG_BATCH];
++	uint64_t count, run;
++	char *hva;
++
++	if (len < sizeof(count) || mig_read_full(fd, &count, sizeof(count)))
++		return (-1);
++	if (count == 0 || count > MIG_BATCH ||
++	    len != sizeof(count) + count * (sizeof(uint64_t) + PAGE_SIZE)) {
++		EPRINTLN("migration: bad page batch");
++		return (-1);
++	}
++	if (mig_read_full(fd, gpas, count * sizeof(uint64_t)) != 0)
++		return (-1);
++	for (uint64_t i = 0; i < count; i += run) {
++		/* Read physically contiguous runs in one go. */
++		for (run = 1; i + run < count; run++)
++			if (gpas[i + run] != gpas[i] + run * PAGE_SIZE)
++				break;
++		if ((gpas[i] & PAGE_MASK) != 0 ||
++		    (hva = vm_map_gpa(ctx, gpas[i], run * PAGE_SIZE)) == NULL) {
++			EPRINTLN("migration: invalid gpa %#lx", gpas[i]);
++			return (-1);
++		}
++		if (mig_read_full(fd, hva, run * PAGE_SIZE) != 0)
++			return (-1);
++	}
++	*npages += count;
++	return (0);
++}
++
++static int
++mig_recv_state(int fd, uint64_t len, struct restore_state *rstate)
++{
++	uint64_t lens[2];
++	char *meta;
++	void *kdata;
++
++	if (len < sizeof(lens) || mig_read_full(fd, lens, sizeof(lens)) != 0)
++		return (-1);
++	if (lens[0] == 0 || lens[1] == 0 || lens[0] > MIG_STATE_MAX ||
++	    lens[1] > MIG_STATE_MAX || len != sizeof(lens) + lens[0] + lens[1]) {
++		EPRINTLN("migration: bad state message");
++		return (-1);
++	}
++	meta = malloc(lens[0] + 1);
++	/* Anonymous mapping: destroy_restore_state() unmaps it. */
++	kdata = mmap(NULL, lens[1], PROT_READ | PROT_WRITE,
++	    MAP_ANON | MAP_PRIVATE, -1, 0);
++	if (meta == NULL || kdata == MAP_FAILED) {
++		free(meta);
++		return (-1);
++	}
++	if (mig_read_full(fd, meta, lens[0]) != 0 ||
++	    mig_read_full(fd, kdata, lens[1]) != 0) {
++		free(meta);
++		munmap(kdata, lens[1]);
++		return (-1);
++	}
++	meta[lens[0]] = '\0';
++	if (load_restore_buffers(rstate, kdata, lens[1], meta,
++	    lens[0]) != 0) {
++		free(meta);
++		return (-1);
++	}
++	free(meta);
++	return (0);
++}
++
++/*
++ * Receive an incoming migration into the freshly created VM.  On success
++ * the guest memory, kernel and device state are restored, and the source
++ * has committed to the migration; the caller then resumes the vCPUs and
++ * calls migrate_receive_finish().  On any failure the guest must not be
++ * started.
++ */
++int
++migrate_receive(struct vmctx *ctx, const char *listen_addr)
++{
++	struct restore_state rstate;
++	struct mig_hello hello;
++	struct mig_hdr hdr;
++	uint64_t npages;
++	double t_start;
++	int fd;
++	bool have_state;
++
++	fd = mig_listen_accept(listen_addr);
++	if (fd < 0)
++		return (-1);
++	mig_setup_socket(fd);
++
++	if (mig_recv_hdr(fd, &hdr) != 0 || hdr.type != MIG_MSG_HELLO ||
++	    hdr.len != sizeof(hello) ||
++	    mig_read_full(fd, &hello, sizeof(hello)) != 0) {
++		EPRINTLN("migration: handshake failed");
++		goto fail;
++	}
++	hello.vmname[sizeof(hello.vmname) - 1] = '\0';
++	if (hello.magic != MIG_MAGIC || hello.version != MIG_VERSION) {
++		mig_send_status(fd, EPROTONOSUPPORT,
++		    "unsupported migration protocol version %u",
++		    hello.version);
++		goto fail;
++	}
++	if (hello.pagesize != PAGE_SIZE || hello.ncpus != (uint32_t)guest_ncpus ||
++	    hello.lowmem != vm_get_lowmem_size(ctx) ||
++	    hello.highmem != vm_get_highmem_size(ctx)) {
++		mig_send_status(fd, EINVAL, "VM configuration mismatch: "
++		    "source has %u vCPUs and %ju MB, destination %d vCPUs "
++		    "and %ju MB", hello.ncpus,
++		    (uintmax_t)(hello.lowmem + hello.highmem) >> 20,
++		    guest_ncpus, (uintmax_t)(vm_get_lowmem_size(ctx) +
++		    vm_get_highmem_size(ctx)) >> 20);
++		EPRINTLN("migration: refusing VM %s: configuration mismatch",
++		    hello.vmname);
++		goto fail;
++	}
++	if (mig_send_status(fd, 0, "ready to receive") != 0)
++		goto fail;
++	EPRINTLN("migration: receiving VM %s", hello.vmname);
++
++	if (vm_pause_devices() != 0) {
++		EPRINTLN("migration: failed to pause devices");
++		goto fail;
++	}
++
++	t_start = mig_now_ms();
++	npages = 0;
++	have_state = false;
++	while (!have_state) {
++		if (mig_recv_hdr(fd, &hdr) != 0) {
++			EPRINTLN("migration: connection lost: %s",
++			    strerror(errno));
++			goto fail;
++		}
++		switch (hdr.type) {
++		case MIG_MSG_PAGES:
++			if (mig_recv_pages(fd, ctx, hdr.len, &npages) != 0) {
++				EPRINTLN("migration: receiving pages failed");
++				goto fail;
++			}
++			/* Progress roughly every 64 MB. */
++			if (npages / 16384 != (npages - MIN(npages, MIG_BATCH))
++			    / 16384)
++				EPRINTLN("migration: %ju pages (%ju MB) received",
++				    (uintmax_t)npages, (uintmax_t)npages >> 8);
++			break;
++		case MIG_MSG_STATE:
++			if (mig_recv_state(fd, hdr.len, &rstate) != 0) {
++				EPRINTLN("migration: receiving state failed");
++				goto fail;
++			}
++			EPRINTLN("migration: vCPU/device state received "
++			    "(%ju KB)", (uintmax_t)hdr.len >> 10);
++			have_state = true;
++			break;
++		case MIG_MSG_ABORT:
++			EPRINTLN("migration: aborted by the source");
++			goto fail;
++		default:
++			EPRINTLN("migration: unexpected message %u", hdr.type);
++			goto fail;
++		}
++	}
++	EPRINTLN("migration: received %ju pages in %.0f ms",
++	    (uintmax_t)npages, mig_now_ms() - t_start);
++
++	if (vm_restore_devices(&rstate) != 0) {
++		destroy_restore_state(&rstate);
++		mig_send_status(fd, EIO, "failed to restore device state");
++		goto fail;
++	}
++	if (vm_restore_kern_structs(ctx, &rstate) != 0) {
++		destroy_restore_state(&rstate);
++		mig_send_status(fd, EIO, "failed to restore kernel state");
++		goto fail;
++	}
++	destroy_restore_state(&rstate);
++	if (vm_resume_devices() != 0) {
++		mig_send_status(fd, EIO, "failed to resume devices");
++		goto fail;
++	}
++
++	/* Ready to run; wait for the source to commit. */
++	EPRINTLN("migration: devices and vCPU state restored, waiting for GO");
++	if (mig_send_status(fd, 0, "state restored") != 0)
++		goto fail;
++	if (mig_recv_hdr(fd, &hdr) != 0 || hdr.type != MIG_MSG_GO) {
++		EPRINTLN("migration: source did not commit, not starting "
++		    "the guest");
++		goto fail;
++	}
++	EPRINTLN("migration: GO received, resuming vCPUs");
++
++	mig_recv_fd = fd;
++	return (0);
++
++fail:
++	close(fd);
++	return (-1);
++}
++
++/* Tell the source that the guest is running here now. */
++void
++migrate_receive_finish(void)
++{
++	if (mig_recv_fd < 0)
++		return;
++	(void)mig_send_status(mig_recv_fd, 0, "guest resumed on destination");
++	close(mig_recv_fd);
++	mig_recv_fd = -1;
++	EPRINTLN("migration: guest resumed");
++}
+diff --git a/usr.sbin/bhyve/migration.h b/usr.sbin/bhyve/migration.h
+new file mode 100644
+index 000000000..f674b5e7c
+--- /dev/null
++++ b/usr.sbin/bhyve/migration.h
+@@ -0,0 +1,41 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 Florian Paul Azim Hoberg (@gyptazy) <gyptazy@gyptazy.com>
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++#ifndef _BHYVE_MIGRATION_H_
++#define	_BHYVE_MIGRATION_H_
++
++#define	MIGRATION_DEFAULT_PORT		24983
++#define	MIGRATION_DEFAULT_DOWNTIME_MS	300
++#define	MIGRATION_DEFAULT_MAX_ROUNDS	30
++
++struct vmctx;
++
++/* Destination side, called from main() before the vCPUs are resumed. */
++int	migrate_receive(struct vmctx *ctx, const char *listen_addr);
++void	migrate_receive_finish(void);
++
++#endif /* _BHYVE_MIGRATION_H_ */
+diff --git a/usr.sbin/bhyve/snapshot.c b/usr.sbin/bhyve/snapshot.c
+index eabe6ab47..e83e53b4e 100644
+--- a/usr.sbin/bhyve/snapshot.c
++++ b/usr.sbin/bhyve/snapshot.c
+@@ -359,6 +359,52 @@ load_restore_file(const char *filename, struct restore_state *rstate)
+ 	return (-1);
+ }
+ 
++/*
++ * Set up a restore state from data already in memory (e.g. received over
++ * the network).  'kdata' must be an anonymous mapping of 'kdata_len' bytes,
++ * ownership passes to 'rstate'.  'meta' is the JSON metadata.
++ */
++int
++load_restore_buffers(struct restore_state *rstate, void *kdata,
++    size_t kdata_len, const char *meta, size_t meta_len)
++{
++	struct ucl_parser *parser;
++	ucl_object_t *obj;
++
++	memset(rstate, 0, sizeof(*rstate));
++	rstate->kdata_fd = -1;
++	rstate->vmmem_fd = -1;
++	rstate->kdata_map = kdata;
++	rstate->kdata_len = kdata_len;
++
++	parser = ucl_parser_new(UCL_PARSER_DEFAULT);
++	if (parser == NULL) {
++		fprintf(stderr, "Failed to initialize UCL parser.\n");
++		goto fail;
++	}
++	if (!ucl_parser_add_chunk(parser, (const unsigned char *)meta,
++	    meta_len)) {
++		fprintf(stderr, "Failed to parse metadata: %s\n",
++		    ucl_parser_get_error(parser));
++		goto fail;
++	}
++	obj = ucl_parser_get_object(parser);
++	if (obj == NULL) {
++		fprintf(stderr, "Failed to parse object.\n");
++		goto fail;
++	}
++	rstate->meta_parser = parser;
++	rstate->meta_root_obj = obj;
++	return (0);
++
++fail:
++	if (parser != NULL)
++		ucl_parser_free(parser);
++	munmap(kdata, kdata_len);
++	rstate->kdata_map = MAP_FAILED;
++	return (-1);
++}
++
+ #define JSON_GET_INT_OR_RETURN(key, obj, result_ptr, ret)			\
+ do {										\
+ 	const ucl_object_t *obj__;						\
+@@ -1189,7 +1235,7 @@ checkpoint_cpu_resume(int vcpu)
+ 	pthread_mutex_unlock(&vcpu_lock);
+ }
+ 
+-static void
++void
+ vm_vcpu_pause(struct vmctx *ctx)
+ {
+ 
+@@ -1201,7 +1247,7 @@ vm_vcpu_pause(struct vmctx *ctx)
+ 	pthread_mutex_unlock(&vcpu_lock);
+ }
+ 
+-static void
++void
+ vm_vcpu_resume(struct vmctx *ctx)
+ {
+ 
+@@ -1212,6 +1258,33 @@ vm_vcpu_resume(struct vmctx *ctx)
+ 	pthread_cond_broadcast(&vcpus_can_run);
+ }
+ 
++/*
++ * Save the kernel and device state of a paused VM, without guest memory.
++ * The data goes to the seekable descriptor 'kdata_fd', the JSON metadata
++ * describing it to 'meta_file'.
++ */
++int
++vm_save_state(struct vmctx *ctx, int kdata_fd, FILE *meta_file, size_t memsz)
++{
++	xo_handle_t *xop;
++	int ret;
++
++	xop = xo_create_to_file(meta_file, XO_STYLE_JSON, XOF_PRETTY);
++	if (xop == NULL) {
++		EPRINTLN("%s: failed to create libxo handle", __func__);
++		return (-1);
++	}
++	ret = vm_snapshot_basic_metadata(ctx, xop, memsz);
++	if (ret == 0 && (ret = vm_save_kern_structs(ctx, kdata_fd, xop)) != 0)
++		EPRINTLN("%s: failed to save kernel state", __func__);
++	if (ret == 0 && (ret = vm_snapshot_devices(kdata_fd, xop)) != 0)
++		EPRINTLN("%s: failed to save device state: %d", __func__, ret);
++	if (ret == 0)
++		xo_finish_h(xop);
++	xo_destroy(xop);
++	return (ret);
++}
++
+ static int
+ vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
+     bool stop_vm)
+@@ -1332,7 +1405,7 @@ vm_checkpoint(struct vmctx *ctx, int fddir, const char *checkpoint_file,
+ }
+ 
+ static int
+-handle_message(struct vmctx *ctx, nvlist_t *nvl)
++handle_message(struct vmctx *ctx, nvlist_t *nvl, int fd)
+ {
+ 	const char *cmd;
+ 	struct ipc_command **ipc_cmd;
+@@ -1343,7 +1416,7 @@ handle_message(struct vmctx *ctx, nvlist_t *nvl)
+ 	cmd = nvlist_get_string(nvl, "cmd");
+ 	IPC_COMMAND_FOREACH(ipc_cmd, ipc_cmd_set) {
+ 		if (strcmp(cmd, (*ipc_cmd)->name) == 0)
+-			return ((*ipc_cmd)->handler(ctx, nvl));
++			return ((*ipc_cmd)->handler(ctx, nvl, fd));
+ 	}
+ 
+ 	return (EOPNOTSUPP);
+@@ -1365,7 +1438,7 @@ checkpoint_thread(void *param)
+ 	while ((fd = accept(thread_info->socket_fd, NULL, NULL)) != -1) {
+ 		nvl = nvlist_recv(fd, 0);
+ 		if (nvl != NULL)
+-			handle_message(thread_info->ctx, nvl);
++			handle_message(thread_info->ctx, nvl, fd);
+ 		else
+ 			EPRINTLN("nvlist_recv() failed: %s", strerror(errno));
+ 
+@@ -1377,7 +1450,7 @@ checkpoint_thread(void *param)
+ }
+ 
+ static int
+-vm_do_checkpoint(struct vmctx *ctx, const nvlist_t *nvl)
++vm_do_checkpoint(struct vmctx *ctx, const nvlist_t *nvl, int fd __unused)
+ {
+ 	int error;
+ 
+diff --git a/usr.sbin/bhyve/snapshot.h b/usr.sbin/bhyve/snapshot.h
+index 8bebdafd6..358bc9481 100644
+--- a/usr.sbin/bhyve/snapshot.h
++++ b/usr.sbin/bhyve/snapshot.h
+@@ -36,6 +36,8 @@
+ #ifndef _BHYVE_SNAPSHOT_
+ #define _BHYVE_SNAPSHOT_
+ 
++#include <stdio.h>
++
+ #include <machine/vmm_snapshot.h>
+ #include <libxo/xo.h>
+ #include <ucl.h>
+@@ -102,6 +104,13 @@ void *checkpoint_thread(void *param);
+ int init_checkpoint_thread(struct vmctx *ctx);
+ 
+ int load_restore_file(const char *filename, struct restore_state *rstate);
++int load_restore_buffers(struct restore_state *rstate, void *kdata,
++    size_t kdata_len, const char *meta, size_t meta_len);
++
++void vm_vcpu_pause(struct vmctx *ctx);
++void vm_vcpu_resume(struct vmctx *ctx);
++int vm_save_state(struct vmctx *ctx, int kdata_fd, FILE *meta_file,
++    size_t memsz);
+ 
+ int vm_snapshot_guest2host_addr(struct vmctx *ctx, void **addrp, size_t len,
+     bool restore_null, struct vm_snapshot_meta *meta);
+diff --git a/usr.sbin/bhyvectl/bhyvectl.c b/usr.sbin/bhyvectl/bhyvectl.c
+index 8c37b670a..325e33513 100644
+--- a/usr.sbin/bhyvectl/bhyvectl.c
++++ b/usr.sbin/bhyvectl/bhyvectl.c
+@@ -52,6 +52,10 @@
+ #include <vmmapi.h>
+ 
+ #ifdef BHYVE_SNAPSHOT
++#include <netdb.h>
++#include <netinet/in.h>
++
++#include "migration.h"
+ #include "snapshot.h"
+ #endif
+ 
+@@ -72,6 +76,9 @@ static int run;
+ static int get_cpu_topology;
+ #ifdef BHYVE_SNAPSHOT
+ static int vm_suspend_opt;
++static int migrate_warm;
++static unsigned long migrate_downtime = MIGRATION_DEFAULT_DOWNTIME_MS;
++static unsigned long migrate_rounds = MIGRATION_DEFAULT_MAX_ROUNDS;
+ #endif
+ 
+ static int get_all;
+@@ -85,6 +92,9 @@ enum {
+ #ifdef BHYVE_SNAPSHOT
+ 	SET_CHECKPOINT_FILE,
+ 	SET_SUSPEND_FILE,
++	SET_MIGRATE,
++	SET_MIGRATE_DOWNTIME,
++	SET_MIGRATE_ROUNDS,
+ #endif
+ 	OPT_LAST,
+ };
+@@ -137,6 +147,10 @@ setup_options(void)
+ #ifdef BHYVE_SNAPSHOT
+ 		{ "checkpoint", 	REQ_ARG, 0,	SET_CHECKPOINT_FILE},
+ 		{ "suspend", 		REQ_ARG, 0,	SET_SUSPEND_FILE},
++		{ "migrate",		REQ_ARG, 0,	SET_MIGRATE },
++		{ "migrate-warm",	NO_ARG,	&migrate_warm,	1 },
++		{ "migrate-downtime",	REQ_ARG, 0,	SET_MIGRATE_DOWNTIME },
++		{ "migrate-rounds",	REQ_ARG, 0,	SET_MIGRATE_ROUNDS },
+ #endif
+ 	};
+ 
+@@ -154,6 +168,9 @@ usage(const struct option *opts)
+ #ifdef BHYVE_SNAPSHOT
+ 	    [SET_CHECKPOINT_FILE] = "filename",
+ 	    [SET_SUSPEND_FILE] = "filename",
++	    [SET_MIGRATE] = "host[:port]",
++	    [SET_MIGRATE_DOWNTIME] = "milliseconds",
++	    [SET_MIGRATE_ROUNDS] = "count",
+ #endif
+ 	};
+ 	(void)fprintf(stderr, "Usage: %s --vm=<vmname>\n", progname);
+@@ -320,6 +337,138 @@ snapshot_request(const char *vmname, char *file, bool suspend)
+ 
+ 	return (send_message(vmname, nvl));
+ }
++
++static int
++connect_migration_target(const char *target)
++{
++	struct addrinfo hints, *res, *ai;
++	char *host, *port, *buf, defport[8];
++	int error, fd;
++
++	if ((buf = strdup(target)) == NULL)
++		return (-1);
++	/* host[:port], host may be a bracketed IPv6 address. */
++	host = buf;
++	port = NULL;
++	if (host[0] == '[') {
++		host++;
++		if ((port = strchr(host, ']')) != NULL) {
++			*port++ = '\0';
++			port = (*port == ':') ? port + 1 : NULL;
++		}
++	} else if ((port = strrchr(host, ':')) != NULL &&
++	    strchr(host, ':') == port) {
++		*port++ = '\0';
++	} else {
++		port = NULL;
++	}
++	if (port == NULL || *port == '\0') {
++		snprintf(defport, sizeof(defport), "%d",
++		    MIGRATION_DEFAULT_PORT);
++		port = defport;
++	}
++
++	memset(&hints, 0, sizeof(hints));
++	hints.ai_family = AF_UNSPEC;
++	hints.ai_socktype = SOCK_STREAM;
++	error = getaddrinfo(host, port, &hints, &res);
++	if (error != 0) {
++		fprintf(stderr, "%s: %s\n", target, gai_strerror(error));
++		free(buf);
++		return (-1);
++	}
++	fd = -1;
++	for (ai = res; ai != NULL; ai = ai->ai_next) {
++		fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
++		if (fd < 0)
++			continue;
++		if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
++			break;
++		close(fd);
++		fd = -1;
++	}
++	if (fd < 0)
++		fprintf(stderr, "cannot connect to %s:%s: %s\n", host, port,
++		    strerror(errno));
++	freeaddrinfo(res);
++	free(buf);
++	return (fd);
++}
++
++/*
++ * Ask bhyve to migrate the VM to 'target' and wait for the outcome.  The
++ * connection to the destination is made here and handed to bhyve.
++ */
++static int
++migrate_request(const char *vmname, const char *target)
++{
++	struct sockaddr_un addr;
++	nvlist_t *nvl, *reply;
++	int error, fd, socket_fd;
++
++	if ((fd = connect_migration_target(target)) < 0)
++		return (EHOSTUNREACH);
++
++	socket_fd = socket(PF_UNIX, SOCK_STREAM, 0);
++	if (socket_fd < 0) {
++		perror("Error creating bhyvectl socket");
++		close(fd);
++		return (errno);
++	}
++	memset(&addr, 0, sizeof(addr));
++	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s%s",
++	    BHYVE_RUN_DIR, vmname);
++	addr.sun_family = AF_UNIX;
++	addr.sun_len = SUN_LEN(&addr);
++	if (connect(socket_fd, (struct sockaddr *)&addr, addr.sun_len) != 0) {
++		perror("connect() failed");
++		close(fd);
++		close(socket_fd);
++		return (errno);
++	}
++
++	nvl = nvlist_create(0);
++	nvlist_add_string(nvl, "cmd", "migrate");
++	nvlist_add_bool(nvl, "live", !migrate_warm);
++	nvlist_add_number(nvl, "downtime_ms", migrate_downtime);
++	nvlist_add_number(nvl, "max_rounds", migrate_rounds);
++	nvlist_move_descriptor(nvl, "socket", fd);
++	if (nvlist_send(socket_fd, nvl) < 0) {
++		perror("nvlist_send() failed");
++		nvlist_destroy(nvl);
++		close(socket_fd);
++		return (errno);
++	}
++	nvlist_destroy(nvl);
++
++	reply = nvlist_recv(socket_fd, 0);
++	close(socket_fd);
++	if (reply == NULL) {
++		fprintf(stderr, "no reply from bhyve\n");
++		return (EIO);
++	}
++	error = nvlist_exists_number(reply, "error") ?
++	    (int)nvlist_get_number(reply, "error") : EIO;
++	if (nvlist_exists_string(reply, "message"))
++		printf("%s: %s\n", error == 0 ? "success" : "failed",
++		    nvlist_get_string(reply, "message"));
++	if (error == 0 && nvlist_exists_number(reply, "pages")) {
++		printf("  pre-copy rounds: %ju\n",
++		    (uintmax_t)nvlist_get_number(reply, "rounds"));
++		printf("  pages sent:      %ju (%ju MB transferred)\n",
++		    (uintmax_t)nvlist_get_number(reply, "pages"),
++		    (uintmax_t)nvlist_get_number(reply, "bytes") / MB);
++		printf("  pages in final stop-and-copy: %ju\n",
++		    (uintmax_t)nvlist_get_number(reply, "final_pages"));
++		printf("  total time:      %.1f ms\n",
++		    nvlist_get_number(reply, "total_us") / 1000.0);
++		printf("  downtime:        %.1f ms\n",
++		    nvlist_get_number(reply, "downtime_us") / 1000.0);
++	}
++	nvlist_destroy(reply);
++	errno = error;
++	return (error);
++}
+ #endif
+ 
+ int
+@@ -334,6 +483,7 @@ main(int argc, char *argv[])
+ 	struct option *opts;
+ #ifdef BHYVE_SNAPSHOT
+ 	char *checkpoint_file = NULL;
++	char *migrate_target = NULL;
+ #endif
+ 
+ 	opts = setup_options();
+@@ -378,6 +528,15 @@ main(int argc, char *argv[])
+ 			checkpoint_file = optarg;
+ 			vm_suspend_opt = (ch == SET_SUSPEND_FILE);
+ 			break;
++		case SET_MIGRATE:
++			migrate_target = optarg;
++			break;
++		case SET_MIGRATE_DOWNTIME:
++			migrate_downtime = strtoul(optarg, NULL, 0);
++			break;
++		case SET_MIGRATE_ROUNDS:
++			migrate_rounds = strtoul(optarg, NULL, 0);
++			break;
+ #endif
+ 		default:
+ 			usage(opts);
+@@ -393,6 +552,8 @@ main(int argc, char *argv[])
+ #ifdef BHYVE_SNAPSHOT
+ 	if (checkpoint_file)
+ 		action_opts++;
++	if (migrate_target)
++		action_opts++;
+ #endif
+ 
+ 	if (action_opts > 1) {
+@@ -522,6 +683,8 @@ main(int argc, char *argv[])
+ #ifdef BHYVE_SNAPSHOT
+ 	if (!error && checkpoint_file)
+ 		error = snapshot_request(vmname, checkpoint_file, vm_suspend_opt);
++	if (!error && migrate_target)
++		error = migrate_request(vmname, migrate_target);
+ #endif
+ 
+ 	if (error)
