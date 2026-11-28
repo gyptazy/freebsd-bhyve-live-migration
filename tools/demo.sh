@@ -175,7 +175,7 @@ q $SRC "test -x /root/dirtytest" || {
 	scp -q "$TOOLS/dirtytest.c" $SRC:/root/ &&
 	    q $SRC "cc -O2 -o /root/dirtytest /root/dirtytest.c -lvmmapi"
 }
-r $SRC "/root/dirtytest $VM 4 1000" | sed 's/^/     /'
+r $SRC "/root/dirtytest -r 4 -i 1000 $VM" | sed 's/^/     /'
 
 # ---------------------------------------------------------------------------
 step "Start the destination bhyve in receive mode" \
