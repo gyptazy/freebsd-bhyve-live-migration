@@ -55,10 +55,10 @@ index b637c45d1..5613f67ce 100644
  /*
   * Deprecated interfaces, do not use them in new code.
 diff --git a/sys/amd64/include/vmm_dev.h b/sys/amd64/include/vmm_dev.h
-index f1c07a983..1f534b9a9 100644
+index f1c07a983..113b960dd 100644
 --- a/sys/amd64/include/vmm_dev.h
 +++ b/sys/amd64/include/vmm_dev.h
-@@ -237,6 +237,27 @@ struct vm_rtc_data {
+@@ -237,6 +237,36 @@ struct vm_rtc_data {
  	uint8_t		value;
  };
  
@@ -71,6 +71,14 @@ index f1c07a983..1f534b9a9 100644
 + * every page that has content (resident or swapped out) is reported.  Bit
 + * 'i' of 'bitmap' corresponds to the page at 'gpa + i * PAGE_SIZE'.
 + * 'ndirty' returns the number of bits set.
++ *
++ * The first CLEAR call starts a tracking session.  Until the session ends,
++ * guest pages are wired, so the guest's memory cannot be paged out.  The
++ * session belongs to the calling process: CLEAR calls from other processes
++ * fail with EBUSY.  If the owner exited without ending the session, a CLEAR
++ * call with VM_DIRTY_BITMAP_ALL takes it over.  VM_DIRTY_BITMAP_STOP
++ * (alone; 'gpa', 'len' and 'bitmap' are ignored) ends the sessions of the
++ * VM, with the same ownership rule.  Destroying the VM also ends them.
 + */
 +struct vm_dirty_bitmap {
 +	vm_paddr_t	gpa;
@@ -81,12 +89,13 @@ index f1c07a983..1f534b9a9 100644
 +};
 +#define	VM_DIRTY_BITMAP_CLEAR	0x1	/* reset the dirty state after reading */
 +#define	VM_DIRTY_BITMAP_ALL	0x2	/* report all pages with content */
++#define	VM_DIRTY_BITMAP_STOP	0x4	/* end tracking, release the pages */
 +#define	VM_DIRTY_BITMAP_MAXLEN	(64UL * 1024 * 1024 * 1024)
 +
  struct vm_cpu_topology {
  	uint16_t	sockets;
  	uint16_t	cores;
-@@ -341,7 +362,10 @@ enum {
+@@ -341,7 +371,10 @@ enum {
  	/* checkpoint */
  	IOCNUM_SNAPSHOT_REQ = 113,
  
@@ -98,13 +107,45 @@ index f1c07a983..1f534b9a9 100644
  };
  
  #define	VM_RUN		\
-@@ -468,4 +492,6 @@ enum {
+@@ -468,4 +501,6 @@ enum {
  	_IOWR('v', IOCNUM_SNAPSHOT_REQ, struct vm_snapshot_meta)
  #define VM_RESTORE_TIME \
  	_IOWR('v', IOCNUM_RESTORE_TIME, int)
 +#define	VM_GET_DIRTY_BITMAP \
 +	_IOWR('v', IOCNUM_GET_DIRTY_BITMAP, struct vm_dirty_bitmap)
  #endif
+diff --git a/sys/amd64/vmm/vmm.c b/sys/amd64/vmm/vmm.c
+index 050cc93d2..fad4a976d 100644
+--- a/sys/amd64/vmm/vmm.c
++++ b/sys/amd64/vmm/vmm.c
+@@ -1949,6 +1949,7 @@ vm_snapshot_vcpus(struct vm *vm, struct vm_snapshot_meta *meta)
+ 	uint64_t tsc, now;
+ 	int ret;
+ 	struct vcpu *vcpu;
++	uint32_t fpusize;
+ 	uint16_t i, maxcpus;
+ 
+ 	now = rdtsc();
+@@ -1967,6 +1968,19 @@ vm_snapshot_vcpus(struct vm *vm, struct vm_snapshot_meta *meta)
+ 		SNAPSHOT_VAR_OR_LEAVE(vcpu->exitinfo, meta, ret, done);
+ 		SNAPSHOT_VAR_OR_LEAVE(vcpu->nextrip, meta, ret, done);
+ 
++		/*
++		 * Guest x87/SSE/AVX register state.  The vCPUs are not
++		 * running, so it is in the save area.  Its layout depends on
++		 * the host's XSAVE features: refuse a different size.
++		 */
++		fpusize = cpu_max_ext_state_size;
++		SNAPSHOT_VAR_OR_LEAVE(fpusize, meta, ret, done);
++		if (fpusize != cpu_max_ext_state_size) {
++			ret = EINVAL;
++			goto done;
++		}
++		SNAPSHOT_BUF_OR_LEAVE(vcpu->guestfpu, fpusize, meta, ret, done);
++
+ 		/*
+ 		 * Save the absolute TSC value by adding now to tsc_offset.
+ 		 *
 diff --git a/sys/amd64/vmm/vmm_dev_machdep.c b/sys/amd64/vmm/vmm_dev_machdep.c
 index 55fccf8f2..abafba3d5 100644
 --- a/sys/amd64/vmm/vmm_dev_machdep.c
@@ -128,23 +169,28 @@ index 55fccf8f2..abafba3d5 100644
  	default:
  		error = ENOTTY;
 diff --git a/sys/dev/vmm/vmm_mem.c b/sys/dev/vmm/vmm_mem.c
-index 5a73cbf7f..6d5170f30 100644
+index 5a73cbf7f..0b3abc0b9 100644
 --- a/sys/dev/vmm/vmm_mem.c
 +++ b/sys/dev/vmm/vmm_mem.c
-@@ -5,9 +5,11 @@
+@@ -5,10 +5,16 @@
   * All rights reserved.
   */
  
 -#include <sys/types.h>
 +#include <sys/param.h>
++#include <sys/counter.h>
++#include <sys/fail.h>
 +#include <sys/kernel.h>
  #include <sys/lock.h>
  #include <sys/malloc.h>
++#include <sys/proc.h>
 +#include <sys/rwlock.h>
  #include <sys/sx.h>
++#include <sys/sysctl.h>
  #include <sys/systm.h>
  
-@@ -20,12 +22,54 @@
+ #include <machine/vmm.h>
+@@ -20,12 +26,120 @@
  #include <vm/vm_map.h>
  #include <vm/vm_object.h>
  #include <vm/vm_page.h>
@@ -161,45 +207,111 @@ index 5a73cbf7f..6d5170f30 100644
 +/*
 + * Live migration dirty page tracking.
 + *
-+ * Guest writes are tracked through the hardware dirty bits of the nested
-+ * page tables (and of any host mappings of guest memory, e.g. bhyve's own
-+ * mapping used for device emulation): pmap_is_modified() and
-+ * pmap_clear_modify() operate on all mappings of a page.
++ * VM_GET_DIRTY_BITMAP with VM_DIRTY_BITMAP_CLEAR reports every guest page
++ * that may have been modified since the previous CLEAR scan returned.  The
++ * caller reads the reported pages after the scan, so the guarantee is: a
++ * write to a page is followed by a scan that reports the page and that
++ * returns after the write is complete.  The CLEAR scans of a memory segment
++ * form a tracking session, which ends with VM_DIRTY_BITMAP_STOP or when the
++ * segment is freed.
 + *
-+ * Two cases are not covered by the pmap dirty bits and are handled here:
++ * Guest memory is modified in one of two ways, the same two the pager has
++ * to know about to not lose data:
 + *
-+ * - Writes done by vmm itself through the direct map (vm_gpa_hold() with
-+ *   VM_PROT_WRITE, e.g. instruction emulation or guest page table A/D bit
-+ *   updates).  These are recorded in the 'kdirty' bitmap.
++ * (a) Through a managed mapping: the guest through the nested page tables,
++ *     bhyve through its own mapping of guest memory, the kernel through
++ *     copyout() to that mapping.  The CPU sets the dirty bit of the PTE.
++ *     pmap_is_modified() and pmap_clear_modify() cover all mappings of a
++ *     page.  For the nested pmap, pmap_invalidate_ept() waits until every
++ *     running vCPU has seen the invalidation, so once a dirty bit is
++ *     cleared, no stale TLB entry can complete a write without setting it
++ *     again.
 + *
-+ * - Guest pages that are replaced by a different physical page (pageout
-+ *   followed by pagein, or relocation).  The new page's pmap dirty state
-+ *   does not reflect modifications made to the old one.  The last observed
-+ *   physical frame of every page is remembered in 'pfn' and a change is
-+ *   treated as a modification.  Pages that are not resident but have
-+ *   swap backing are always reported as dirty.
++ * (b) Through a page hold: vm_fault_hold_pages() with VM_PROT_WRITE, used
++ *     by vm_gpa_hold() (instruction emulation, guest page table A/D bit
++ *     updates, /dev/vmm writes) and by physio and unmapped I/O (bhyve block
++ *     reads from raw devices and O_DIRECT files).  These writes go through
++ *     the direct map, an unmanaged mapping or DMA and set no PTE dirty bit.
++ *     Instead the holder sets m->dirty to VM_PAGE_BITS_ALL (if it was not
++ *     already) before writing, and keeps the page wired until it is done.
++ *
++ * For every page it tracks, the session does this under the object lock
++ * and the page's exclusive busy lock:
++ *
++ * 1. It wires the page until the session ends and remembers its frame.  A
++ *    wired page is never laundered, freed or relocated, and the page daemon
++ *    cannot remove its mappings (vm_page_try_remove_write()/_all() refuse
++ *    wired pages), so the dirty bits cannot move from the PTEs to m->dirty
++ *    and the page cannot be replaced behind the tracker's back.  A page
++ *    that was not wired by the previous scan (first scan, busy, not
++ *    resident) is always reported.
++ * 2. A PTE dirty bit is moved to m->dirty (for the pager), cleared, and the
++ *    page is reported.
++ * 3. m->dirty == VM_PAGE_BITS_ALL means the page was modified, through a
++ *    hold or as found in step 2.  The page is reported and "armed": one
++ *    dirty bit is cleared.  The page stays dirty for the pager, but the
++ *    next holder sets VM_PAGE_BITS_ALL again.
++ * 4. After arming, if anyone besides the session and a wired guest memory
++ *    mapping (bhyve -S) holds a wiring, a holder may still be writing:
++ *    m->dirty is set back to VM_PAGE_BITS_ALL so the next scan reports the
++ *    page again.  The holder wires the page (atomic) before it reads
++ *    m->dirty; the tracker arms the page (atomic, see
++ *    vm_page_clear_dirty_mask()) before it reads the wire count.  With a
++ *    full barrier on both sides, either the holder sees the armed page and
++ *    marks it, or the tracker sees the wiring.
++ *
++ * Non-resident pages that have swap backing are reported by every scan:
++ * they can be paged in, modified and paged out again between two scans.
++ *
++ * Armed pages are only partially dirty.  The swap pager requires fully
++ * dirty pages, which is safe here because the session's wiring keeps them
++ * from being laundered; ending the session marks them fully dirty again.
++ *
++ * A session belongs to the process that started it, so a second consumer
++ * of the dirty log (e.g. a test tool) cannot silently consume dirty state
++ * that a migration still needs: CLEAR scans by other processes fail with
++ * EBUSY.  If the owner has exited without ending the session, a CLEAR scan
++ * with VM_DIRTY_BITMAP_ALL (which restarts tracking) takes it over.
++ *
++ * The fail point debug.fail_point.vmm_dirty_drop discards dirty reports,
++ * for testing that the consumers detect a lossy dirty log.
 + */
 +struct vm_dirty_track {
 +	vm_pindex_t	npages;
-+	uint32_t	*pfn;		/* last observed frame, 0 = none */
-+	u_long		*kdirty;	/* written through vm_gpa_hold() */
++	/* Protected by the segment object's lock. */
++	pid_t		owner;		/* session owner, 0 if none */
++	uint32_t	*pfn;		/* frame wired by the session, 0 = none */
 +};
 +
 +static MALLOC_DEFINE(M_VMMDIRTY, "vmm_dirty", "vmm dirty page tracking");
 +
-+/*
-+ * Number of in-flight vm_gpa_hold() mappings with write access, across all
-+ * VMs.  While non-zero, collected 'kdirty' bits are left set so they are
-+ * reported again by the next scan, since the write may not have landed yet.
-+ */
-+static volatile u_int vm_gpa_write_holds;
++SYSCTL_DECL(_hw_vmm);
 +
-+#define	VM_GPA_COOKIE_WRITE	0x1UL
-+#define	VM_DIRTY_LBITS		(sizeof(u_long) * NBBY)
++static SYSCTL_NODE(_hw_vmm, OID_AUTO, dirty, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
++    "Live migration dirty page tracking");
++static COUNTER_U64_DEFINE_EARLY(vm_dirty_scans);
++SYSCTL_COUNTER_U64(_hw_vmm_dirty, OID_AUTO, scans, CTLFLAG_RD,
++    &vm_dirty_scans, "Scans that cleared the dirty state");
++static COUNTER_U64_DEFINE_EARLY(vm_dirty_reported);
++SYSCTL_COUNTER_U64(_hw_vmm_dirty, OID_AUTO, reported, CTLFLAG_RD,
++    &vm_dirty_reported, "Pages reported dirty");
++static COUNTER_U64_DEFINE_EARLY(vm_dirty_held);
++SYSCTL_COUNTER_U64(_hw_vmm_dirty, OID_AUTO, held, CTLFLAG_RD,
++    &vm_dirty_held, "Pages held by others during a scan, reported again");
++static COUNTER_U64_DEFINE_EARLY(vm_dirty_busy);
++SYSCTL_COUNTER_U64(_hw_vmm_dirty, OID_AUTO, busy, CTLFLAG_RD,
++    &vm_dirty_busy, "Pages busy during a scan, reported again");
++static COUNTER_U64_DEFINE_EARLY(vm_dirty_wired);
++SYSCTL_COUNTER_U64(_hw_vmm_dirty, OID_AUTO, wired, CTLFLAG_RD,
++    &vm_dirty_wired, "Pages wired by tracking sessions");
++static COUNTER_U64_DEFINE_EARLY(vm_dirty_anomalies);
++SYSCTL_COUNTER_U64(_hw_vmm_dirty, OID_AUTO, anomalies, CTLFLAG_RD,
++    &vm_dirty_anomalies,
++    "Session pages that were replaced or vanished despite the wiring");
  
  int
  vm_mem_init(struct vm_mem *mem, vm_offset_t lo, vm_offset_t hi)
-@@ -250,6 +294,7 @@ vm_free_memseg(struct vm *vm, int ident)
+@@ -250,6 +364,7 @@ vm_free_memseg(struct vm *vm, int ident)
  
  	seg = &vm_mem(vm)->mem_segs[ident];
  	if (seg->object != NULL) {
@@ -207,41 +319,83 @@ index 5a73cbf7f..6d5170f30 100644
  		vm_object_deallocate(seg->object);
  		bzero(seg, sizeof(struct vm_mem_seg));
  	}
-@@ -449,6 +494,23 @@ _vm_gpa_hold(struct vm *vm, vm_paddr_t gpa, size_t len, int reqprot,
+@@ -487,3 +602,339 @@ vm_gpa_release(void *cookie)
  
- 	if (count == 1) {
- 		*cookie = m;
-+		if ((reqprot & VM_PROT_WRITE) != 0) {
-+			struct vm_dirty_track *dt;
-+			vm_pindex_t pidx;
-+
-+			atomic_add_int(&vm_gpa_write_holds, 1);
-+			*cookie = (void *)((uintptr_t)m | VM_GPA_COOKIE_WRITE);
-+			dt = atomic_load_ptr(
-+			    &vm_mem(vm)->mem_segs[mm->segid].dirty);
-+			if (dt != NULL) {
-+				pidx = (mm->segoff + trunc_page(gpa) - mm->gpa)
-+				    >> PAGE_SHIFT;
-+				if (pidx < dt->npages)
-+					atomic_set_long(
-+					    &dt->kdirty[pidx / VM_DIRTY_LBITS],
-+					    1UL << (pidx % VM_DIRTY_LBITS));
-+			}
-+		}
- 		return ((void *)(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m)) + pageoff));
- 	} else {
- 		*cookie = NULL;
-@@ -483,7 +545,194 @@ vm_gpa_hold_global(struct vm *vm, vm_paddr_t gpa, size_t len, int reqprot,
- void
- vm_gpa_release(void *cookie)
- {
--	vm_page_t m = cookie;
-+	vm_page_t m;
- 
-+	m = (vm_page_t)((uintptr_t)cookie & ~VM_GPA_COOKIE_WRITE);
  	vm_page_unwire(m, PQ_ACTIVE);
-+	if (((uintptr_t)cookie & VM_GPA_COOKIE_WRITE) != 0)
-+		atomic_subtract_rel_int(&vm_gpa_write_holds, 1);
+ }
++
++/*
++ * Returns true if the process that owns a session has exited.  May sleep,
++ * so it is called before taking the object lock, and the owner is checked
++ * again under the lock.
++ */
++static bool
++vm_dirty_owner_gone(pid_t owner)
++{
++	struct proc *p;
++
++	if ((p = pfind(owner)) == NULL)
++		return (true);
++	PROC_UNLOCK(p);
++	return (false);
++}
++
++/*
++ * End the tracking session of a segment: release the session's wirings and
++ * make armed pages fully dirty again for the pager.  Only the owner may end
++ * a session, unless 'force' is set or the owner has exited.
++ */
++static int
++vm_dirty_track_stop(struct vm_mem_seg *seg, bool force)
++{
++	struct pctrie_iter pages;
++	struct vm_dirty_track *dt;
++	vm_object_t obj;
++	vm_page_t m;
++	uint32_t *pfn;
++	u_long unwired;
++	pid_t owner;
++	bool gone;
++
++	dt = atomic_load_ptr(&seg->dirty);
++	if (dt == NULL)
++		return (0);
++	obj = seg->object;
++	unwired = 0;
++
++	owner = dt->owner;
++	gone = force || owner == 0 || owner == curproc->p_pid ||
++	    vm_dirty_owner_gone(owner);
++
++	VM_OBJECT_WLOCK(obj);
++	if (!gone || (!force && dt->owner != owner)) {
++		VM_OBJECT_WUNLOCK(obj);
++		return (EBUSY);
++	}
++	pfn = dt->pfn;
++	dt->pfn = NULL;
++	dt->owner = 0;
++	if (pfn != NULL) {
++		vm_page_iter_init(&pages, obj);
++		for (vm_pindex_t idx = 0; idx < dt->npages; idx++) {
++			if (pfn[idx] == 0)
++				continue;
++			m = vm_radix_iter_lookup(&pages, idx);
++			if (m == NULL || atop(VM_PAGE_TO_PHYS(m)) != pfn[idx]) {
++				/* Cannot happen while the page is wired. */
++				counter_u64_add(vm_dirty_anomalies, 1);
++				continue;
++			}
++			if (m->dirty != 0)
++				vm_page_dirty(m);
++			vm_page_unwire(m, PQ_ACTIVE);
++			unwired++;
++		}
++	}
++	VM_OBJECT_WUNLOCK(obj);
++	counter_u64_add(vm_dirty_wired, -(int64_t)unwired);
++	free(pfn, M_VMMDIRTY);
++	return (0);
 +}
 +
 +static void
@@ -252,9 +406,8 @@ index 5a73cbf7f..6d5170f30 100644
 +	dt = seg->dirty;
 +	if (dt == NULL)
 +		return;
++	(void)vm_dirty_track_stop(seg, true);
 +	seg->dirty = NULL;
-+	free(dt->pfn, M_VMMDIRTY);
-+	free(dt->kdirty, M_VMMDIRTY);
 +	free(dt, M_VMMDIRTY);
 +}
 +
@@ -269,14 +422,8 @@ index 5a73cbf7f..6d5170f30 100644
 +
 +	dt = malloc(sizeof(*dt), M_VMMDIRTY, M_WAITOK | M_ZERO);
 +	dt->npages = seg->len >> PAGE_SHIFT;
-+	dt->pfn = malloc(dt->npages * sizeof(*dt->pfn), M_VMMDIRTY,
-+	    M_WAITOK | M_ZERO);
-+	dt->kdirty = malloc(howmany(dt->npages, VM_DIRTY_LBITS) *
-+	    sizeof(u_long), M_VMMDIRTY, M_WAITOK | M_ZERO);
 +	if (!atomic_cmpset_ptr((volatile uintptr_t *)&seg->dirty,
 +	    (uintptr_t)NULL, (uintptr_t)dt)) {
-+		free(dt->pfn, M_VMMDIRTY);
-+		free(dt->kdirty, M_VMMDIRTY);
 +		free(dt, M_VMMDIRTY);
 +		dt = atomic_load_ptr(&seg->dirty);
 +	}
@@ -286,26 +433,57 @@ index 5a73cbf7f..6d5170f30 100644
 +/*
 + * Scan 'npages' pages of a memory segment, starting at page index 'pidx',
 + * and set bit 'bit + i' in 'bitmap' for every page that is dirty.
++ * 'basewire' is the number of wirings every page of the range has from a
++ * wired guest memory mapping.  See the comment at the top of the file.
 + */
-+static size_t
++static int
 +vm_dirty_scan_seg(struct vm_mem_seg *seg, vm_pindex_t pidx, size_t npages,
-+    uint64_t *bitmap, size_t bit, bool clear, bool all)
++    uint64_t *bitmap, size_t bit, int flags, u_int basewire, size_t *ndirtyp)
 +{
 +	struct pctrie_iter pages;
 +	struct vm_dirty_track *dt;
 +	vm_object_t obj;
 +	vm_page_t m;
-+	vm_pindex_t idx;
-+	u_long *kw, kmask;
-+	uint32_t pfn;
++	vm_pindex_t idx, frame;
++	uint32_t *newpfn;
 +	size_t i, ndirty;
-+	bool dirty, swap;
++	u_long nbusy, nheld, nwired;
++	pid_t owner, pid;
++	bool all, clear, dirty, orphan, swap;
 +
++	clear = (flags & VM_DIRTY_BITMAP_CLEAR) != 0;
++	all = (flags & VM_DIRTY_BITMAP_ALL) != 0;
++	pid = curproc->p_pid;
 +	dt = vm_dirty_track_get(seg);
 +	obj = seg->object;
-+	ndirty = 0;
++	newpfn = NULL;
++	ndirty = nbusy = nheld = nwired = 0;
++
++	owner = dt->owner;
++	orphan = clear && all && owner != 0 && owner != pid &&
++	    vm_dirty_owner_gone(owner);
 +
 +	VM_OBJECT_WLOCK(obj);
++	if (clear) {
++		if (dt->owner != 0 && dt->owner != pid &&
++		    !(orphan && dt->owner == owner)) {
++			VM_OBJECT_WUNLOCK(obj);
++			return (EBUSY);
++		}
++		while (dt->pfn == NULL) {
++			/* Start a session. */
++			if (newpfn != NULL) {
++				dt->pfn = newpfn;
++				newpfn = NULL;
++				break;
++			}
++			VM_OBJECT_WUNLOCK(obj);
++			newpfn = malloc(dt->npages * sizeof(*dt->pfn),
++			    M_VMMDIRTY, M_WAITOK | M_ZERO);
++			VM_OBJECT_WLOCK(obj);
++		}
++		dt->owner = pid;
++	}
 +	swap = (obj->flags & OBJ_SWAP) != 0;
 +	vm_page_iter_init(&pages, obj);
 +	for (i = 0; i < npages; i++) {
@@ -320,52 +498,91 @@ index 5a73cbf7f..6d5170f30 100644
 +			 */
 +			if (swap && vm_pager_has_page(obj, idx, NULL, NULL))
 +				dirty = true;
-+			if (clear)
-+				dt->pfn[idx] = 0;
-+		} else {
-+			pfn = atop(VM_PAGE_TO_PHYS(m));
-+			if (all || dt->pfn[idx] != pfn)
-+				dirty = true;
-+			if (vm_page_tryxbusy(m) == 0) {
-+				/* Busy, so it may be changing: look again. */
-+				dirty = true;
++			if (dt->pfn != NULL && dt->pfn[idx] != 0) {
++				/* Cannot happen while the page is wired. */
++				counter_u64_add(vm_dirty_anomalies, 1);
 +				if (clear)
 +					dt->pfn[idx] = 0;
-+			} else {
-+				if (pmap_is_modified(m)) {
-+					dirty = true;
-+					if (clear) {
-+						/* Keep the pager's view. */
-+						vm_page_dirty(m);
-+						pmap_clear_modify(m);
-+					}
-+				}
-+				if (clear)
-+					dt->pfn[idx] = pfn;
-+				vm_page_xunbusy(m);
++				dirty = true;
 +			}
++			goto next;
 +		}
-+
-+		kw = &dt->kdirty[idx / VM_DIRTY_LBITS];
-+		kmask = 1UL << (idx % VM_DIRTY_LBITS);
-+		if ((*kw & kmask) != 0) {
++		if (vm_page_tryxbusy(m) == 0) {
++			/* Busy, so it may be changing: look again. */
++			dirty = true;
++			nbusy++;
++			goto next;
++		}
++		frame = atop(VM_PAGE_TO_PHYS(m));
++		if (dt->pfn != NULL && dt->pfn[idx] != 0 &&
++		    dt->pfn[idx] != frame) {
++			/*
++			 * The page wired by the session was replaced.  Cannot
++			 * happen; its wiring is lost.
++			 */
++			counter_u64_add(vm_dirty_anomalies, 1);
++			if (clear)
++				dt->pfn[idx] = 0;
++		}
++		if (!vm_page_all_valid(m) || frame > UINT32_MAX) {
++			/* Not trackable, report it every time. */
++			dirty = true;
++			vm_page_xunbusy(m);
++			goto next;
++		}
++		if (all || dt->pfn == NULL || dt->pfn[idx] != frame)
++			dirty = true;
++		if (pmap_is_modified(m)) {
 +			dirty = true;
 +			if (clear) {
-+				atomic_clear_long(kw, kmask);
-+				/* A write may still be in progress. */
-+				if (atomic_load_acq_int(&vm_gpa_write_holds) != 0)
-+					atomic_set_long(kw, kmask);
++				/* Keep the pager's view. */
++				vm_page_dirty(m);
++				pmap_clear_modify(m);
 +			}
 +		}
-+
++		if (m->dirty == VM_PAGE_BITS_ALL)
++			dirty = true;
++		if (clear) {
++			if (dt->pfn[idx] != frame) {
++				vm_page_wire(m);
++				dt->pfn[idx] = frame;
++				nwired++;
++			}
++			/* Arm: the next holder marks it fully dirty again. */
++			if (m->dirty == VM_PAGE_BITS_ALL)
++				vm_page_clear_dirty(m, 0, DEV_BSIZE);
++			atomic_thread_fence_seq_cst();
++			if (VPRC_WIRE_COUNT(atomic_load_int(&m->ref_count)) >
++			    1 + basewire) {
++				/* A holder may still be writing. */
++				vm_page_dirty(m);
++				nheld++;
++			}
++		}
++		vm_page_xunbusy(m);
++next:
++		/*
++		 * Testing only: lose some of the dirty state, to check that
++		 * the consumers catch it (dirtytest -v, migration with
++		 * memory verification).
++		 */
++		if (dirty && clear)
++			KFAIL_POINT_CODE(DEBUG_FP, vmm_dirty_drop,
++			    dirty = false);
 +		if (dirty) {
 +			bitmap[(bit + i) / 64] |= 1UL << ((bit + i) % 64);
 +			ndirty++;
 +		}
 +	}
 +	VM_OBJECT_WUNLOCK(obj);
++	free(newpfn, M_VMMDIRTY);
 +
-+	return (ndirty);
++	counter_u64_add(vm_dirty_reported, ndirty);
++	counter_u64_add(vm_dirty_busy, nbusy);
++	counter_u64_add(vm_dirty_held, nheld);
++	counter_u64_add(vm_dirty_wired, nwired);
++	*ndirtyp += ndirty;
++	return (0);
 +}
 +
 +int
@@ -377,8 +594,20 @@ index 5a73cbf7f..6d5170f30 100644
 +	vm_paddr_t gpa, end;
 +	size_t bitmap_len, npages, n, bit;
 +	int error, i;
-+	bool clear;
 +
++	mem = vm_mem(vm);
++	vm_assert_memseg_locked(vm);
++
++	if (db->flags == VM_DIRTY_BITMAP_STOP) {
++		error = 0;
++		for (i = 0; i < VM_MAX_MEMSEGS; i++)
++			if (mem->mem_segs[i].object != NULL &&
++			    mem->mem_segs[i].sysmem &&
++			    vm_dirty_track_stop(&mem->mem_segs[i], false) != 0)
++				error = EBUSY;
++		db->ndirty = 0;
++		return (error);
++	}
 +	if ((db->gpa & PAGE_MASK) != 0 || (db->len & PAGE_MASK) != 0 ||
 +	    db->len == 0 || db->len > VM_DIRTY_BITMAP_MAXLEN ||
 +	    db->gpa + db->len < db->gpa)
@@ -386,14 +615,11 @@ index 5a73cbf7f..6d5170f30 100644
 +	if ((db->flags & ~(VM_DIRTY_BITMAP_CLEAR | VM_DIRTY_BITMAP_ALL)) != 0)
 +		return (EINVAL);
 +
-+	mem = vm_mem(vm);
-+	vm_assert_memseg_locked(vm);
-+	clear = (db->flags & VM_DIRTY_BITMAP_CLEAR) != 0;
-+
 +	npages = db->len >> PAGE_SHIFT;
 +	bitmap_len = howmany(npages, 64) * sizeof(uint64_t);
 +	bitmap = malloc(bitmap_len, M_VMMDIRTY, M_WAITOK | M_ZERO);
 +
++	error = 0;
 +	db->ndirty = 0;
 +	gpa = db->gpa;
 +	end = db->gpa + db->len;
@@ -417,16 +643,22 @@ index 5a73cbf7f..6d5170f30 100644
 +
 +		n = (MIN(end, mm->gpa + mm->len) - gpa) >> PAGE_SHIFT;
 +		bit = (gpa - db->gpa) >> PAGE_SHIFT;
-+		db->ndirty += vm_dirty_scan_seg(&mem->mem_segs[mm->segid],
++		error = vm_dirty_scan_seg(&mem->mem_segs[mm->segid],
 +		    (mm->segoff + gpa - mm->gpa) >> PAGE_SHIFT, n, bitmap,
-+		    bit, clear, (db->flags & VM_DIRTY_BITMAP_ALL) != 0);
++		    bit, db->flags, (mm->flags & VM_MEMMAP_F_WIRED) != 0 ? 1 : 0,
++		    &db->ndirty);
++		if (error != 0)
++			break;
 +		gpa += n << PAGE_SHIFT;
 +	}
++	if (error == 0 && (db->flags & VM_DIRTY_BITMAP_CLEAR) != 0)
++		counter_u64_add(vm_dirty_scans, 1);
 +
-+	error = copyout(bitmap, db->bitmap, bitmap_len);
++	if (error == 0)
++		error = copyout(bitmap, db->bitmap, bitmap_len);
 +	free(bitmap, M_VMMDIRTY);
 +	return (error);
- }
++}
 diff --git a/sys/dev/vmm/vmm_mem.h b/sys/dev/vmm/vmm_mem.h
 index 64bb29352..22d1ebcec 100644
 --- a/sys/dev/vmm/vmm_mem.h
@@ -629,10 +861,10 @@ index d7a3a173e..7edb67245 100644
  #define IPC_COMMAND(set, name, function)			\
 diff --git a/usr.sbin/bhyve/migration.c b/usr.sbin/bhyve/migration.c
 new file mode 100644
-index 000000000..047e87d5b
+index 000000000..cd4e778cb
 --- /dev/null
 +++ b/usr.sbin/bhyve/migration.c
-@@ -0,0 +1,1021 @@
+@@ -0,0 +1,1312 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -678,9 +910,13 @@ index 000000000..047e87d5b
 + *   dst -> src  STATUS	 accept or refuse
 + *   src -> dst  PAGES	 guest pages, repeated; while the guest is running
 + *			 (pre-copy rounds, using the kernel dirty page log)
-+ *			 and once more after the vCPUs and devices are paused
++ *			 and once more after the vCPUs and devices are paused,
++ *			 until the dirty log reports no more pages
 + *   src -> dst  STATE	 kernel and device state (snapshot format)
-+ *   dst -> src  STATUS	 state restored, ready to run
++ *   src -> dst  VERIFY	 optional: a hash of every guest page, compared
++ *			 by the destination with its copy
++ *   src -> dst  DONE	 all memory and state sent
++ *   dst -> src  STATUS	 state restored (and memory verified), ready to run
 + *   src -> dst  GO	 commit: the source will never run the guest again
 + *   dst -> src  STATUS	 vCPUs resumed on the destination
 + *
@@ -727,8 +963,10 @@ index 000000000..047e87d5b
 +#include "snapshot.h"
 +
 +#define	MIG_MAGIC	0x47494d4556594842ULL	/* "BHYVEMIG" */
-+#define	MIG_VERSION	1
++#define	MIG_VERSION	2
 +#define	MIG_BATCH	512			/* pages per PAGES message */
++#define	MIG_VERIFY_BATCH 8192			/* hashes per VERIFY message */
++#define	MIG_SETTLE_MAX	4		/* rescans of the paused guest */
 +#define	MIG_STATE_MAX	(256UL * 1024 * 1024)	/* max. device state size */
 +
 +enum mig_msg_type {
@@ -738,6 +976,8 @@ index 000000000..047e87d5b
 +	MIG_MSG_STATE,
 +	MIG_MSG_GO,
 +	MIG_MSG_ABORT,
++	MIG_MSG_VERIFY,
++	MIG_MSG_DONE,
 +};
 +
 +struct mig_hdr {
@@ -751,10 +991,17 @@ index 000000000..047e87d5b
 +	uint32_t	version;
 +	uint32_t	pagesize;
 +	uint32_t	ncpus;
-+	uint32_t	pad;
++	uint32_t	flags;
 +	uint64_t	lowmem;
 +	uint64_t	highmem;
 +	char		vmname[64];
++};
++
++#define	MIG_HELLO_VERIFY	0x1	/* VERIFY messages follow STATE */
++
++struct mig_verify {
++	uint64_t	gpa;		/* first page */
++	uint64_t	count;		/* followed by 'count' page hashes */
 +};
 +
 +struct mig_status {
@@ -773,6 +1020,7 @@ index 000000000..047e87d5b
 +
 +struct mig_opts {
 +	bool		live;
++	bool		verify;
 +	unsigned	max_rounds;
 +	unsigned	downtime_ms;
 +};
@@ -782,6 +1030,9 @@ index 000000000..047e87d5b
 +	uint64_t	pages;		/* pages sent in total */
 +	uint64_t	bytes;		/* bytes sent in total */
 +	uint64_t	final_pages;	/* pages sent with the guest paused */
++	uint64_t	settle_pages;	/* of which reported again by rescans */
++	uint64_t	verified_pages;
++	double		verify_ms;
 +	double		total_ms;
 +	double		downtime_ms;
 +	double		mbps;		/* last measured throughput, MB/s */
@@ -924,8 +1175,93 @@ index 000000000..047e87d5b
 +}
 +
 +/*
++ * Hash of a guest page, used to verify the transferred memory.  Not
++ * cryptographic: it detects pages lost by the dirty log, not tampering.
++ */
++#define	MIG_HASH_P1	0x9e3779b185ebca87ULL
++#define	MIG_HASH_P2	0xc2b2ae3d27d4eb4fULL
++
++static uint64_t
++mig_hash_round(uint64_t acc, uint64_t w)
++{
++	acc += w * MIG_HASH_P2;
++	acc = (acc << 31) | (acc >> 33);
++	return (acc * MIG_HASH_P1);
++}
++
++static uint64_t
++mig_page_hash(const void *page)
++{
++	const uint64_t *w = page;
++	uint64_t h[4] = { 1, 2, 3, 4 }, r;
++
++	for (size_t i = 0; i < PAGE_SIZE / sizeof(*w); i += 4) {
++		h[0] = mig_hash_round(h[0], w[i]);
++		h[1] = mig_hash_round(h[1], w[i + 1]);
++		h[2] = mig_hash_round(h[2], w[i + 2]);
++		h[3] = mig_hash_round(h[3], w[i + 3]);
++	}
++	r = h[0] ^ ((h[1] << 7) | (h[1] >> 57)) ^
++	    ((h[2] << 12) | (h[2] >> 52)) ^ ((h[3] << 18) | (h[3] >> 46));
++	r ^= r >> 33;
++	r *= MIG_HASH_P2;
++	r ^= r >> 29;
++	return (r);
++}
++
++/*
++ * Hash 'count' pages starting at 'gpa'.  Pages without content (never
++ * touched) are not read, so they are not faulted in: they hash like a page
++ * of zeroes.
++ */
++static int
++mig_hash_pages(struct vmctx *ctx, vm_paddr_t gpa, size_t count,
++    uint64_t *hashes)
++{
++	static uint64_t zero_hash;
++	uint64_t content[howmany(MIG_VERIFY_BATCH, 64)];
++	char *hva;
++
++	if (zero_hash == 0) {
++		void *zero = calloc(1, PAGE_SIZE);
++
++		if (zero == NULL)
++			return (-1);
++		zero_hash = mig_page_hash(zero);
++		free(zero);
++	}
++	assert(count <= MIG_VERIFY_BATCH);
++	if (vm_get_dirty_bitmap(ctx, gpa, count * PAGE_SIZE, content,
++	    VM_DIRTY_BITMAP_ALL, NULL) != 0)
++		return (-1);
++	for (size_t i = 0; i < count; i++) {
++		if ((content[i / 64] & (1UL << (i % 64))) == 0) {
++			hashes[i] = zero_hash;
++			continue;
++		}
++		hva = vm_map_gpa(ctx, gpa + i * PAGE_SIZE, PAGE_SIZE);
++		if (hva == NULL) {
++			errno = EFAULT;
++			return (-1);
++		}
++		hashes[i] = mig_page_hash(hva);
++	}
++	return (0);
++}
++
++/*
 + * Source side.
 + */
++
++/* End dirty tracking, which releases the guest pages it wired. */
++static void
++mig_stop_dirty_tracking(struct vmctx *ctx)
++{
++	if (vm_get_dirty_bitmap(ctx, 0, 0, NULL, VM_DIRTY_BITMAP_STOP,
++	    NULL) != 0)
++		EPRINTLN("migration: cannot stop dirty tracking: %s",
++		    strerror(errno));
++}
 +
 +static int
 +mig_regions_init(struct vmctx *ctx, struct mig_region *r)
@@ -1144,6 +1480,54 @@ index 000000000..047e87d5b
 +	return (error);
 +}
 +
++/* Send a hash of every guest page, with the guest paused. */
++static int
++mig_send_verify(int fd, struct vmctx *ctx, struct mig_region *r,
++    struct mig_stats *stats)
++{
++	struct mig_verify vh;
++	uint64_t *hashes;
++	struct mig_hdr hdr;
++	struct iovec iov[3];
++	double t0;
++	int error;
++
++	hashes = malloc(MIG_VERIFY_BATCH * sizeof(*hashes));
++	if (hashes == NULL)
++		return (-1);
++	t0 = mig_now_ms();
++	error = 0;
++	for (int i = 0; i < 2 && error == 0; i++) {
++		for (size_t pg = 0; pg < r[i].npages; pg += vh.count) {
++			vh.gpa = r[i].gpa + pg * PAGE_SIZE;
++			vh.count = MIN(r[i].npages - pg, MIG_VERIFY_BATCH);
++			if (mig_hash_pages(ctx, vh.gpa, vh.count,
++			    hashes) != 0) {
++				EPRINTLN("migration: hashing %#lx: %s", vh.gpa,
++				    strerror(errno));
++				error = -1;
++				break;
++			}
++			hdr.type = MIG_MSG_VERIFY;
++			hdr.pad = 0;
++			hdr.len = sizeof(vh) + vh.count * sizeof(*hashes);
++			iov[0] = (struct iovec){ &hdr, sizeof(hdr) };
++			iov[1] = (struct iovec){ &vh, sizeof(vh) };
++			iov[2] = (struct iovec){ hashes,
++			    vh.count * sizeof(*hashes) };
++			if (mig_writev_full(fd, iov, nitems(iov)) != 0) {
++				error = -1;
++				break;
++			}
++			stats->bytes += sizeof(hdr) + hdr.len;
++			stats->verified_pages += vh.count;
++		}
++	}
++	free(hashes);
++	stats->verify_ms = mig_now_ms() - t0;
++	return (error);
++}
++
 +static int
 +migrate_send(struct vmctx *ctx, int fd, const struct mig_opts *opts,
 +    struct mig_stats *stats, char *msg, size_t msglen)
@@ -1155,10 +1539,10 @@ index 000000000..047e87d5b
 +	ssize_t pending, threshold, prev;
 +	unsigned stalled;
 +	int error, flags;
-+	bool paused, committed;
++	bool paused, committed, tracking;
 +
 +	memset(stats, 0, sizeof(*stats));
-+	paused = committed = false;
++	paused = committed = tracking = false;
 +	t_start = mig_now_ms();
 +	mig_setup_socket(fd);
 +
@@ -1174,6 +1558,7 @@ index 000000000..047e87d5b
 +	hello.version = MIG_VERSION;
 +	hello.pagesize = PAGE_SIZE;
 +	hello.ncpus = guest_ncpus;
++	hello.flags = opts->verify ? MIG_HELLO_VERIFY : 0;
 +	hello.lowmem = regions[0].len;
 +	hello.highmem = regions[1].len;
 +	strlcpy(hello.vmname, vm_get_name(ctx), sizeof(hello.vmname));
@@ -1204,6 +1589,7 @@ index 000000000..047e87d5b
 +			    strerror(errno));
 +			goto fail;
 +		}
++		tracking = true;
 +		flags = VM_DIRTY_BITMAP_CLEAR;
 +		/* Give up on converging if the dirty set stops shrinking. */
 +		if (prev >= 0 && pending >= prev)
@@ -1250,18 +1636,44 @@ index 000000000..047e87d5b
 +	}
 +	EPRINTLN("migration: +%.1f ms guest paused, block I/O drained",
 +	    mig_now_ms() - t_pause);
-+	pending = mig_scan_dirty(ctx, regions, flags);
-+	if (pending < 0) {
-+		snprintf(msg, msglen, "dirty page scan: %s", strerror(errno));
-+		goto fail;
++
++	/*
++	 * Copy what was dirtied since the last round, then scan again until
++	 * the dirty log reports nothing: with the guest paused, only pages
++	 * the kernel could not vouch for are reported again (held or busy
++	 * during the scan, or paged in by the copy itself).  Memory that
++	 * keeps changing means something still writes to the paused guest.
++	 */
++	for (unsigned i = 0;; i++) {
++		pending = mig_scan_dirty(ctx, regions, flags);
++		if (pending < 0) {
++			snprintf(msg, msglen, "dirty page scan: %s",
++			    strerror(errno));
++			goto fail;
++		}
++		tracking = true;
++		flags = VM_DIRTY_BITMAP_CLEAR;
++		if (i > 0 && pending == 0)
++			break;
++		if (i > 0) {
++			EPRINTLN("migration: rescan %u of the paused guest: "
++			    "%zd pages reported again", i, pending);
++			if (i > MIG_SETTLE_MAX) {
++				snprintf(msg, msglen, "guest memory keeps "
++				    "changing while paused (%zd pages)",
++				    pending);
++				goto fail;
++			}
++			stats->settle_pages += pending;
++		}
++		stats->final_pages += pending;
++		if (mig_send_pending(fd, ctx, regions, stats) != 0) {
++			snprintf(msg, msglen, "send: %s", strerror(errno));
++			goto fail;
++		}
 +	}
-+	stats->final_pages = pending;
-+	if (mig_send_pending(fd, ctx, regions, stats) != 0) {
-+		snprintf(msg, msglen, "send: %s", strerror(errno));
-+		goto fail;
-+	}
-+	EPRINTLN("migration: +%.1f ms final copy of %zd pages sent",
-+	    mig_now_ms() - t_pause, pending);
++	EPRINTLN("migration: +%.1f ms final copy of %ju pages sent",
++	    mig_now_ms() - t_pause, (uintmax_t)stats->final_pages);
 +	round_bytes = stats->bytes;
 +	if (mig_send_state(fd, ctx, regions[0].len + regions[1].len,
 +	    stats) != 0) {
@@ -1271,6 +1683,19 @@ index 000000000..047e87d5b
 +	EPRINTLN("migration: +%.1f ms vCPU/device state sent (%ju KB)",
 +	    mig_now_ms() - t_pause, (uintmax_t)(stats->bytes - round_bytes)
 +	    >> 10);
++	if (opts->verify) {
++		if (mig_send_verify(fd, ctx, regions, stats) != 0) {
++			snprintf(msg, msglen, "failed to send page hashes");
++			goto fail;
++		}
++		EPRINTLN("migration: +%.1f ms hashes of %ju pages sent "
++		    "(%.1f ms)", mig_now_ms() - t_pause,
++		    (uintmax_t)stats->verified_pages, stats->verify_ms);
++	}
++	if (mig_send_msg(fd, MIG_MSG_DONE, NULL, 0) != 0) {
++		snprintf(msg, msglen, "send: %s", strerror(errno));
++		goto fail;
++	}
 +
 +	/* Wait for the destination to have restored everything. */
 +	if (mig_recv_status(fd, msg, msglen) != 0)
@@ -1301,6 +1726,9 @@ index 000000000..047e87d5b
 +	assert(!committed);
 +	EPRINTLN("migration: aborted: %s", msg);
 +	(void)mig_send_msg(fd, MIG_MSG_ABORT, NULL, 0);
++	/* The guest stays here: give its memory back to the pager. */
++	if (tracking)
++		mig_stop_dirty_tracking(ctx);
 +	if (paused) {
 +		if (vm_resume_devices() != 0)
 +			EPRINTLN("migration: failed to resume devices");
@@ -1325,6 +1753,8 @@ index 000000000..047e87d5b
 +
 +	opts.live = !nvlist_exists_bool(nvl, "live") ||
 +	    nvlist_get_bool(nvl, "live");
++	opts.verify = nvlist_exists_bool(nvl, "verify") &&
++	    nvlist_get_bool(nvl, "verify");
 +	opts.max_rounds = nvlist_exists_number(nvl, "max_rounds") ?
 +	    nvlist_get_number(nvl, "max_rounds") :
 +	    MIGRATION_DEFAULT_MAX_ROUNDS;
@@ -1332,8 +1762,8 @@ index 000000000..047e87d5b
 +	    nvlist_get_number(nvl, "downtime_ms") :
 +	    MIGRATION_DEFAULT_DOWNTIME_MS;
 +
-+	EPRINTLN("migration: starting %s migration", opts.live ? "live" :
-+	    "stop-and-copy");
++	EPRINTLN("migration: starting %s migration%s", opts.live ? "live" :
++	    "stop-and-copy", opts.verify ? " with memory verification" : "");
 +	memset(msg, 0, sizeof(msg));
 +	error = migrate_send(ctx, fd, &opts, &stats, msg, sizeof(msg));
 +
@@ -1346,6 +1776,12 @@ index 000000000..047e87d5b
 +	nvlist_add_number(reply, "pages", stats.pages);
 +	nvlist_add_number(reply, "bytes", stats.bytes);
 +	nvlist_add_number(reply, "final_pages", stats.final_pages);
++	nvlist_add_number(reply, "settle_pages", stats.settle_pages);
++	if (opts.verify) {
++		nvlist_add_number(reply, "verified_pages",
++		    stats.verified_pages);
++		nvlist_add_number(reply, "verify_us", stats.verify_ms * 1000);
++	}
 +	nvlist_add_number(reply, "total_us", stats.total_ms * 1000);
 +	nvlist_add_number(reply, "downtime_us", stats.downtime_ms * 1000);
 +	if (nvlist_send(reply_fd, reply) != 0)
@@ -1509,6 +1945,48 @@ index 000000000..047e87d5b
 +	return (0);
 +}
 +
++struct mig_verify_result {
++	uint64_t	pages;		/* pages compared */
++	uint64_t	mismatches;
++	uint64_t	first_gpa;	/* first mismatching page */
++};
++
++/* Compare the source's page hashes with the pages received here. */
++static int
++mig_recv_verify(int fd, struct vmctx *ctx, uint64_t len,
++    struct mig_verify_result *res)
++{
++	static uint64_t src[MIG_VERIFY_BATCH], dst[MIG_VERIFY_BATCH];
++	struct mig_verify vh;
++
++	if (len < sizeof(vh) || mig_read_full(fd, &vh, sizeof(vh)) != 0)
++		return (-1);
++	if (vh.count == 0 || vh.count > MIG_VERIFY_BATCH ||
++	    len != sizeof(vh) + vh.count * sizeof(uint64_t) ||
++	    (vh.gpa & PAGE_MASK) != 0) {
++		EPRINTLN("migration: bad verify message");
++		return (-1);
++	}
++	if (mig_read_full(fd, src, vh.count * sizeof(uint64_t)) != 0)
++		return (-1);
++	if (mig_hash_pages(ctx, vh.gpa, vh.count, dst) != 0) {
++		EPRINTLN("migration: hashing %#lx: %s", vh.gpa,
++		    strerror(errno));
++		return (-1);
++	}
++	for (uint64_t i = 0; i < vh.count; i++) {
++		if (src[i] == dst[i])
++			continue;
++		if (res->mismatches < 8)
++			EPRINTLN("migration: page %#lx differs from the source",
++			    vh.gpa + i * PAGE_SIZE);
++		if (res->mismatches++ == 0)
++			res->first_gpa = vh.gpa + i * PAGE_SIZE;
++	}
++	res->pages += vh.count;
++	return (0);
++}
++
 +/*
 + * Receive an incoming migration into the freshly created VM.  On success
 + * the guest memory, kernel and device state are restored, and the source
@@ -1520,12 +1998,13 @@ index 000000000..047e87d5b
 +migrate_receive(struct vmctx *ctx, const char *listen_addr)
 +{
 +	struct restore_state rstate;
++	struct mig_verify_result vres;
 +	struct mig_hello hello;
 +	struct mig_hdr hdr;
-+	uint64_t npages;
++	uint64_t npages, total;
 +	double t_start;
 +	int fd;
-+	bool have_state;
++	bool done, have_state;
 +
 +	fd = mig_listen_accept(listen_addr);
 +	if (fd < 0)
@@ -1569,18 +2048,19 @@ index 000000000..047e87d5b
 +
 +	t_start = mig_now_ms();
 +	npages = 0;
-+	have_state = false;
-+	while (!have_state) {
++	memset(&vres, 0, sizeof(vres));
++	have_state = done = false;
++	while (!done) {
 +		if (mig_recv_hdr(fd, &hdr) != 0) {
 +			EPRINTLN("migration: connection lost: %s",
 +			    strerror(errno));
-+			goto fail;
++			goto fail_state;
 +		}
 +		switch (hdr.type) {
 +		case MIG_MSG_PAGES:
 +			if (mig_recv_pages(fd, ctx, hdr.len, &npages) != 0) {
 +				EPRINTLN("migration: receiving pages failed");
-+				goto fail;
++				goto fail_state;
 +			}
 +			/* Progress roughly every 64 MB. */
 +			if (npages / 16384 != (npages - MIN(npages, MIG_BATCH))
@@ -1589,24 +2069,64 @@ index 000000000..047e87d5b
 +				    (uintmax_t)npages, (uintmax_t)npages >> 8);
 +			break;
 +		case MIG_MSG_STATE:
++			if (have_state) {
++				EPRINTLN("migration: duplicate state");
++				goto fail_state;
++			}
 +			if (mig_recv_state(fd, hdr.len, &rstate) != 0) {
 +				EPRINTLN("migration: receiving state failed");
-+				goto fail;
++				goto fail_state;
 +			}
 +			EPRINTLN("migration: vCPU/device state received "
 +			    "(%ju KB)", (uintmax_t)hdr.len >> 10);
 +			have_state = true;
 +			break;
++		case MIG_MSG_VERIFY:
++			if ((hello.flags & MIG_HELLO_VERIFY) == 0 ||
++			    !have_state ||
++			    mig_recv_verify(fd, ctx, hdr.len, &vres) != 0) {
++				EPRINTLN("migration: receiving page hashes "
++				    "failed");
++				goto fail_state;
++			}
++			break;
++		case MIG_MSG_DONE:
++			if (!have_state || hdr.len != 0) {
++				EPRINTLN("migration: incomplete migration");
++				goto fail_state;
++			}
++			done = true;
++			break;
 +		case MIG_MSG_ABORT:
 +			EPRINTLN("migration: aborted by the source");
-+			goto fail;
++			goto fail_state;
 +		default:
 +			EPRINTLN("migration: unexpected message %u", hdr.type);
-+			goto fail;
++			goto fail_state;
 +		}
 +	}
 +	EPRINTLN("migration: received %ju pages in %.0f ms",
 +	    (uintmax_t)npages, mig_now_ms() - t_start);
++
++	if ((hello.flags & MIG_HELLO_VERIFY) != 0) {
++		total = (vm_get_lowmem_size(ctx) + vm_get_highmem_size(ctx)) /
++		    PAGE_SIZE;
++		if (vres.pages != total || vres.mismatches != 0) {
++			destroy_restore_state(&rstate);
++			EPRINTLN("migration: memory verification failed: "
++			    "%ju of %ju pages differ, %ju pages compared",
++			    (uintmax_t)vres.mismatches, (uintmax_t)total,
++			    (uintmax_t)vres.pages);
++			mig_send_status(fd, EIO, "memory verification failed: "
++			    "%ju of %ju pages differ (first at gpa %#jx), "
++			    "%ju pages compared", (uintmax_t)vres.mismatches,
++			    (uintmax_t)total, (uintmax_t)vres.first_gpa,
++			    (uintmax_t)vres.pages);
++			goto fail;
++		}
++		EPRINTLN("migration: memory verified: all %ju pages match the "
++		    "source", (uintmax_t)total);
++	}
 +
 +	if (vm_restore_devices(&rstate) != 0) {
 +		destroy_restore_state(&rstate);
@@ -1638,6 +2158,9 @@ index 000000000..047e87d5b
 +	mig_recv_fd = fd;
 +	return (0);
 +
++fail_state:
++	if (have_state)
++		destroy_restore_state(&rstate);
 +fail:
 +	close(fd);
 +	return (-1);
@@ -1874,7 +2397,7 @@ index 8bebdafd6..358bc9481 100644
  int vm_snapshot_guest2host_addr(struct vmctx *ctx, void **addrp, size_t len,
      bool restore_null, struct vm_snapshot_meta *meta);
 diff --git a/usr.sbin/bhyvectl/bhyvectl.c b/usr.sbin/bhyvectl/bhyvectl.c
-index 8c37b670a..325e33513 100644
+index 8c37b670a..416d04a7b 100644
 --- a/usr.sbin/bhyvectl/bhyvectl.c
 +++ b/usr.sbin/bhyvectl/bhyvectl.c
 @@ -52,6 +52,10 @@
@@ -1888,17 +2411,18 @@ index 8c37b670a..325e33513 100644
  #include "snapshot.h"
  #endif
  
-@@ -72,6 +76,9 @@ static int run;
+@@ -72,6 +76,10 @@ static int run;
  static int get_cpu_topology;
  #ifdef BHYVE_SNAPSHOT
  static int vm_suspend_opt;
 +static int migrate_warm;
++static int migrate_verify;
 +static unsigned long migrate_downtime = MIGRATION_DEFAULT_DOWNTIME_MS;
 +static unsigned long migrate_rounds = MIGRATION_DEFAULT_MAX_ROUNDS;
  #endif
  
  static int get_all;
-@@ -85,6 +92,9 @@ enum {
+@@ -85,6 +93,9 @@ enum {
  #ifdef BHYVE_SNAPSHOT
  	SET_CHECKPOINT_FILE,
  	SET_SUSPEND_FILE,
@@ -1908,18 +2432,19 @@ index 8c37b670a..325e33513 100644
  #endif
  	OPT_LAST,
  };
-@@ -137,6 +147,10 @@ setup_options(void)
+@@ -137,6 +148,11 @@ setup_options(void)
  #ifdef BHYVE_SNAPSHOT
  		{ "checkpoint", 	REQ_ARG, 0,	SET_CHECKPOINT_FILE},
  		{ "suspend", 		REQ_ARG, 0,	SET_SUSPEND_FILE},
 +		{ "migrate",		REQ_ARG, 0,	SET_MIGRATE },
 +		{ "migrate-warm",	NO_ARG,	&migrate_warm,	1 },
++		{ "migrate-verify",	NO_ARG,	&migrate_verify, 1 },
 +		{ "migrate-downtime",	REQ_ARG, 0,	SET_MIGRATE_DOWNTIME },
 +		{ "migrate-rounds",	REQ_ARG, 0,	SET_MIGRATE_ROUNDS },
  #endif
  	};
  
-@@ -154,6 +168,9 @@ usage(const struct option *opts)
+@@ -154,6 +170,9 @@ usage(const struct option *opts)
  #ifdef BHYVE_SNAPSHOT
  	    [SET_CHECKPOINT_FILE] = "filename",
  	    [SET_SUSPEND_FILE] = "filename",
@@ -1929,7 +2454,7 @@ index 8c37b670a..325e33513 100644
  #endif
  	};
  	(void)fprintf(stderr, "Usage: %s --vm=<vmname>\n", progname);
-@@ -320,6 +337,138 @@ snapshot_request(const char *vmname, char *file, bool suspend)
+@@ -320,6 +339,150 @@ snapshot_request(const char *vmname, char *file, bool suspend)
  
  	return (send_message(vmname, nvl));
  }
@@ -2026,6 +2551,7 @@ index 8c37b670a..325e33513 100644
 +	nvl = nvlist_create(0);
 +	nvlist_add_string(nvl, "cmd", "migrate");
 +	nvlist_add_bool(nvl, "live", !migrate_warm);
++	nvlist_add_bool(nvl, "verify", migrate_verify != 0);
 +	nvlist_add_number(nvl, "downtime_ms", migrate_downtime);
 +	nvlist_add_number(nvl, "max_rounds", migrate_rounds);
 +	nvlist_move_descriptor(nvl, "socket", fd);
@@ -2054,8 +2580,19 @@ index 8c37b670a..325e33513 100644
 +		printf("  pages sent:      %ju (%ju MB transferred)\n",
 +		    (uintmax_t)nvlist_get_number(reply, "pages"),
 +		    (uintmax_t)nvlist_get_number(reply, "bytes") / MB);
-+		printf("  pages in final stop-and-copy: %ju\n",
++		printf("  pages in final stop-and-copy: %ju",
 +		    (uintmax_t)nvlist_get_number(reply, "final_pages"));
++		if (nvlist_exists_number(reply, "settle_pages") &&
++		    nvlist_get_number(reply, "settle_pages") != 0)
++			printf(" (%ju reported again by rescans)",
++			    (uintmax_t)nvlist_get_number(reply,
++			    "settle_pages"));
++		printf("\n");
++		if (nvlist_exists_number(reply, "verified_pages"))
++			printf("  memory verified: %ju pages match (%.1f ms)\n",
++			    (uintmax_t)nvlist_get_number(reply,
++			    "verified_pages"),
++			    nvlist_get_number(reply, "verify_us") / 1000.0);
 +		printf("  total time:      %.1f ms\n",
 +		    nvlist_get_number(reply, "total_us") / 1000.0);
 +		printf("  downtime:        %.1f ms\n",
@@ -2068,7 +2605,7 @@ index 8c37b670a..325e33513 100644
  #endif
  
  int
-@@ -334,6 +483,7 @@ main(int argc, char *argv[])
+@@ -334,6 +497,7 @@ main(int argc, char *argv[])
  	struct option *opts;
  #ifdef BHYVE_SNAPSHOT
  	char *checkpoint_file = NULL;
@@ -2076,7 +2613,7 @@ index 8c37b670a..325e33513 100644
  #endif
  
  	opts = setup_options();
-@@ -378,6 +528,15 @@ main(int argc, char *argv[])
+@@ -378,6 +542,15 @@ main(int argc, char *argv[])
  			checkpoint_file = optarg;
  			vm_suspend_opt = (ch == SET_SUSPEND_FILE);
  			break;
@@ -2092,7 +2629,7 @@ index 8c37b670a..325e33513 100644
  #endif
  		default:
  			usage(opts);
-@@ -393,6 +552,8 @@ main(int argc, char *argv[])
+@@ -393,6 +566,8 @@ main(int argc, char *argv[])
  #ifdef BHYVE_SNAPSHOT
  	if (checkpoint_file)
  		action_opts++;
@@ -2101,7 +2638,7 @@ index 8c37b670a..325e33513 100644
  #endif
  
  	if (action_opts > 1) {
-@@ -522,6 +683,8 @@ main(int argc, char *argv[])
+@@ -522,6 +697,8 @@ main(int argc, char *argv[])
  #ifdef BHYVE_SNAPSHOT
  	if (!error && checkpoint_file)
  		error = snapshot_request(vmname, checkpoint_file, vm_suspend_opt);

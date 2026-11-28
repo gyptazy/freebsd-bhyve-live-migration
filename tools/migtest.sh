@@ -11,7 +11,8 @@
 #   - memtest inside the guest reported no MISMATCH and keeps running
 #
 # Environment: HOST_A, HOST_B (ssh targets), ADDR_A, ADDR_B (migration
-# addresses), GUEST_IP, SETTLE (seconds to watch the guest after a migration).
+# addresses), GUEST_IP, SETTLE (seconds to watch the guest after a migration),
+# EXTRA (bhyve options the guest was started with, see tools/vm.sh).
 
 HOST_A=${HOST_A:-root@10.10.10.198}
 HOST_B=${HOST_B:-root@10.10.10.197}
@@ -27,7 +28,7 @@ src=$HOST_A; dst=$HOST_B; dstaddr=$ADDR_B
 fail=0
 for i in $(seq 1 $N); do
 	echo "=== migration $i/$N: ${src#root@} -> ${dst#root@} $OPTS"
-	ssh $dst ": > /var/log/bhyve-$VM.log; /root/vm.sh receive" \
+	ssh $dst ": > /var/log/bhyve-$VM.log; EXTRA='$EXTRA' /root/vm.sh receive" \
 	    </dev/null >/dev/null 2>&1
 	sleep 1
 	# Count mismatches seen so far so only new ones are reported.

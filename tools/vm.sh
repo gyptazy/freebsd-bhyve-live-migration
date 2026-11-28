@@ -11,6 +11,9 @@
 #   vm.sh exec <command>         type a command on the guest console
 #   vm.sh log                    show the captured console log
 #
+# EXTRA adds bhyve options, e.g. EXTRA="-s 4,virtio-blk,/dev/md9" for a
+# second disk (used by tools/dirtyproof.sh).
+#
 # All bhyve output goes to /var/log/bhyve-$VM.log, the guest console is
 # captured to /var/log/bhyve-$VM.console.
 
@@ -29,7 +32,7 @@ devargs() {
 	    "-s 0,hostbridge -s 1,lpc" \
 	    "-s 2,virtio-blk,${DISK},direct" \
 	    "-s 3,virtio-net,tap0,mac=58:9c:fc:00:77:10" \
-	    "-l com1,${NMDM}A"
+	    "-l com1,${NMDM}A" ${EXTRA}
 }
 
 setup() {
@@ -102,6 +105,8 @@ exec)
 	# Log in if the console sits at the login prompt.
 	if tail -2 ${CONLOG} | grep -q 'login: *$'; then
 		printf 'root\r' > ${NMDM}B; sleep 2
+		# The login shell's resizewin(1) eats the next input.
+		printf '\r' > ${NMDM}B; sleep 1
 	fi
 	printf '%s\r' "$*" > ${NMDM}B; sleep ${WAIT:-2}
 	tail -${LINES:-10} ${CONLOG} | tr -d '\r'
