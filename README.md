@@ -8,7 +8,8 @@ test bed). Stop-and-copy ("warm") migration is also supported.
 It builds on bhyve's experimental snapshot code (`BHYVE_SNAPSHOT`), which
 already saves and restores vCPU, kernel-device and emulated-device state.
 This patch adds two things: kernel dirty-page tracking for guest memory,
-and a network migration protocol in bhyve/bhyvectl.
+and a network migration protocol in bhyve/bhyvectl, optionally encrypted
+with TLS 1.3 and a shared key file.
 
 ```
 patches/bhyve-live-migration-15.1.patch   patch against releng/15.1 (src)
@@ -39,6 +40,7 @@ bhyvectl --vm=guest1 --migrate=10.10.10.197[:24983]
     [--migrate-downtime=<ms>]    # downtime target, default 300
     [--migrate-rounds=<n>]       # max. pre-copy rounds, default 30
     [--migrate-verify]           # compare all guest memory before commit
+    [--migrate-key=<file>]       # encrypt, see "Encrypted migration"
 ```
 
 `bhyvectl` waits for the result and prints statistics:
@@ -49,6 +51,7 @@ success: migration completed
   pages sent:      70560 (277 MB transferred)
   pages in final stop-and-copy: 6246
   memory verified: 131072 pages match (34.9 ms)
+  encryption:      none
   total time:      1847.0 ms
   downtime:        217.7 ms
 ```
@@ -67,6 +70,51 @@ failed: memory verification failed: 526 of 131072 pages differ (first at gpa 0x3
 ```
 
 It adds roughly 30 ms of downtime per 512 MB of guest memory.
+
+### Encrypted migration
+
+Without a key, guest memory and state cross the network in plain text, and
+anyone who can reach the destination port can push a guest into it. To
+prevent both, give both hosts the same secret key file:
+
+```sh
+# once, on one host; copy the file to the other host (e.g. with scp)
+install -d -m 700 /etc/bhyve
+(umask 077; openssl rand -hex 32 > /etc/bhyve/migration.key)
+```
+
+Destination: add `-o migration.key=/etc/bhyve/migration.key` to the bhyve
+command line. Source: add `--migrate-key=/etc/bhyve/migration.key` to
+`bhyvectl --migrate`. bhyvectl then reports
+`encryption: TLS 1.3, AES-128-GCM in the kernel`.
+
+- The connection is TLS 1.3 with a pre-shared key derived from the file
+  (SHA-256 of its content, trailing whitespace ignored). No certificates,
+  no CA. Each side proves it has the key, so the source only sends the
+  guest to a destination with the key, and the destination only accepts
+  one from a source with it.
+- Every session also uses a fresh ECDHE key exchange (forward secrecy): a
+  recorded migration stays unreadable even if the key file leaks later.
+- A destination with a key accepts no plain-text connection. Connections
+  that fail the handshake, or do not finish it within 15 s, are logged
+  and dropped, and the destination keeps waiting for the real source.
+- The key file must be a regular file of at least 32 characters that only
+  its owner can access (`chmod 600`), otherwise it is refused.
+- After the handshake the kernel encrypts the socket (KTLS,
+  `kern.ipc.tls.enable=1`, the default). The migration itself is
+  unchanged and runs at the same speed, and the source bhyve stays in
+  its Capsicum sandbox (bhyvectl does the handshake and passes the
+  encrypted socket). If the kernel cannot take over the session, the
+  migration fails instead of falling back to plain text.
+
+Typical errors:
+
+```
+10.10.10.197: TLS handshake failed: tlsv1 alert decrypt error (the hosts use different keys)
+failed: connection lost: Connection reset by peer (if the destination has a migration.key, use --migrate-key)
+migration: rejected connection from 10.10.10.198: TLS handshake failed: wrong version number (the peer does not use encryption)
+migration: handshake failed: the source uses encryption, set migration.key
+```
 
 ## Testing it yourself
 
@@ -198,6 +246,14 @@ below).
 `bhyvectl` opens the TCP connection itself and passes the socket to bhyve
 over the existing control socket (`/var/run/bhyve/<vm>`). That way bhyve does
 not need network access inside its Capsicum sandbox.
+
+With a key (`migration_tls.c`, shared by bhyvectl and bhyve), bhyvectl and
+the destination bhyve first run a TLS 1.3 PSK handshake in OpenSSL
+(`TLS_AES_128_GCM_SHA256`, psk_dhe_ke, no session tickets) and hand the
+session keys to the kernel with `SSL_OP_ENABLE_KTLS`. The handshake only
+succeeds if KTLS took over both directions. From then on the socket carries
+TLS records, but both programs keep using plain `read`/`writev`, so the
+protocol below is the same with and without encryption.
 
 ```
 src -> dst  HELLO   protocol version 2, vCPU count, memory layout (checked
@@ -338,8 +394,9 @@ What the checks found:
   passthrough cannot be migrated.
 - Same CPU model/TSC frequency is assumed. Guest TSC is carried over
   continuously; the guest wall clock lags by the downtime (NTP fixes it).
-- No encryption/authentication on the migration socket. Use a trusted
-  migration network (or tunnel it).
+- Without `--migrate-key`/`migration.key`, the migration socket is neither
+  encrypted nor authenticated: use a trusted migration network. With a key,
+  both hosts need OpenSSL and KTLS (both in GENERIC/base on 15.1).
 - No compression or zero-page elision yet. Never-touched pages are not sent.
 - While a migration runs, the dirty tracker wires the guest's memory (like
   `bhyve -S`), so the guest must fit into host RAM. A failed migration
@@ -377,12 +434,19 @@ Guest workloads (`tools/`):
 | `tools/dirtyproof.sh` + 6× ping-pong `--migrate-verify --migrate-downtime=5`, 3 times | all pass, 27 verified migrations, 0 memtest errors (2 of 2 runs failed before the FPU fix) |
 | lossy dirty log (fail point, 1%) with `--migrate-verify`, 6× | destination refuses (~600 pages differ), guest continues on the source |
 | second dirty-log consumer during a migration | `EBUSY`, migration aborts cleanly, guest continues |
+| encrypted, `--migrate-verify`, 4× ping-pong | OK, 0 errors, 1.0–1.5 s total, downtime 181–209 ms (plain text: 1.6 s, 172 ms) |
+| encrypted: `tools/dirtyproof.sh` + 6× ping-pong `--migrate-verify --migrate-downtime=5` | all pass, 0 memtest errors, downtime 145–156 ms |
+| encrypted, packet capture | only TLS records: no protocol magic, no VM name (plain text: both visible) |
+| wrong key / source without key / idle connection (15 s) | each rejected and logged, destination keeps waiting, the next migration with the right key succeeds |
+| source with key, destination without | destination says "the source uses encryption, set migration.key", guest continues on source |
+| key file mode 644, too short, missing | refused with a message, on either side |
 
 ## Tools
 
 - `tools/vm.sh` (on the hosts): `setup`, `start`, `receive [port]`,
   `migrate <host>`, `stop`, `console`, `exec <cmd>`, `log`; `EXTRA` adds
-  bhyve options (e.g. a second disk)
+  bhyve options (e.g. a second disk), `KEY` encrypts (`receive`/`migrate`;
+  also honored by `migtest.sh` and `dirtyproof.sh`)
 - `tools/demo.sh [-w fast|slow|idle] [bhyvectl options]`: narrated demo
   with live, timestamped logs from both hosts, the guest and ping
 - `tools/migtest.sh N [bhyvectl options]`: ping-pong migration test with

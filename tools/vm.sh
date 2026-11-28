@@ -14,6 +14,9 @@
 # EXTRA adds bhyve options, e.g. EXTRA="-s 4,virtio-blk,/dev/md9" for a
 # second disk (used by tools/dirtyproof.sh).
 #
+# KEY is a migration key file (same content on both hosts, mode 600): with
+# it, receive only accepts an encrypted migration, and migrate encrypts.
+#
 # All bhyve output goes to /var/log/bhyve-$VM.log, the guest console is
 # captured to /var/log/bhyve-$VM.console.
 
@@ -80,14 +83,15 @@ receive)
 	bhyvectl --destroy --vm=${VM} >/dev/null 2>&1
 	: > ${CONLOG}
 	echo "=== receive $(date)" >> ${LOG}
-	daemon -o ${LOG} bhyve $(devargs) -R 0.0.0.0:${2:-$PORT} ${VM} \
-	    </dev/null >/dev/null 2>&1
+	daemon -o ${LOG} bhyve $(devargs) ${KEY:+-o migration.key=${KEY}} \
+	    -R 0.0.0.0:${2:-$PORT} ${VM} </dev/null >/dev/null 2>&1
 	sleep 1; capture_console
 	;;
 migrate)
 	[ -n "$2" ] || { echo "usage: $0 migrate <host> [port]"; exit 1; }
 	shift
-	bhyvectl --vm=${VM} --migrate=$1:${2:-$PORT} ${MIGRATE_OPTS}
+	bhyvectl --vm=${VM} --migrate=$1:${2:-$PORT} \
+	    ${KEY:+--migrate-key=${KEY}} ${MIGRATE_OPTS}
 	;;
 stop)
 	bhyvectl --vm=${VM} --force-poweroff >/dev/null 2>&1
@@ -115,7 +119,7 @@ log)
 	tail -${2:-30} ${CONLOG}
 	;;
 *)
-	sed -n '3,15p' $0
+	sed -n '3,18p' $0
 	exit 1
 	;;
 esac

@@ -23,7 +23,7 @@
 #   5. live migration HOST_B -> HOST_A with --migrate-verify: succeeds
 #
 # Environment: HOST_A, HOST_B (ssh targets), ADDR_A, ADDR_B (migration
-# addresses), GUEST_IP, VM.  Needs the patched stack on both hosts and
+# addresses), GUEST_IP, VM, KEY (migration key file: encrypted migrations).  Needs the patched stack on both hosts and
 # /root/vm.sh, /root/dirtytest (tools/vm.sh, tools/dirtytest.c) on them.
 
 HOST_A=${HOST_A:-root@10.10.10.198}
@@ -62,11 +62,13 @@ running_on() {
 
 # migrate <src> <dst> <dstaddr> <expect: ok|refused>
 migrate() {
-	ssh $2 ": > /var/log/bhyve-$VM.log; EXTRA='$EXTRA' /root/vm.sh receive" \
+	ssh $2 ": > /var/log/bhyve-$VM.log;
+	    EXTRA='$EXTRA' KEY='$KEY' /root/vm.sh receive" \
 	    </dev/null >/dev/null 2>&1
 	sleep 1
 	out=$(ssh $1 ": > /var/log/bhyve-$VM.log;
-	    bhyvectl --vm=$VM --migrate=$3 --migrate-verify")
+	    bhyvectl --vm=$VM --migrate=$3 --migrate-verify \
+	    ${KEY:+--migrate-key=$KEY}")
 	rc=$?
 	echo "$out" | sed 's/^/  | /'
 	sleep 5

@@ -691,7 +691,7 @@ index 64bb29352..22d1ebcec 100644
  int vm_gla2gpa_nofault(struct vcpu *vcpu, struct vm_guest_paging *paging,
      uint64_t gla, int prot, uint64_t *gpa, int *is_fault);
 diff --git a/usr.sbin/bhyve/Makefile b/usr.sbin/bhyve/Makefile
-index 25fb71b57..b3bb33b4a 100644
+index 25fb71b57..3bf6fbb68 100644
 --- a/usr.sbin/bhyve/Makefile
 +++ b/usr.sbin/bhyve/Makefile
 @@ -72,7 +72,8 @@ SRCS=	\
@@ -704,6 +704,17 @@ index 25fb71b57..b3bb33b4a 100644
  .endif
  
  .include "${MACHINE_CPUARCH}/Makefile.inc"
+@@ -116,6 +117,10 @@ LIBADD+=	netgraph
+ .if ${MK_OPENSSL} == "no"
+ CFLAGS+=-DNO_OPENSSL
+ .else
++.if ${MK_BHYVE_SNAPSHOT} != "no"
++SRCS+=	migration_tls.c
++LIBADD+=	ssl
++.endif
+ LIBADD+=	crypto
+ CFLAGS+=-DOPENSSL_API_COMPAT=0x10100000L
+ .endif
 diff --git a/usr.sbin/bhyve/amd64/bhyverun_machdep.c b/usr.sbin/bhyve/amd64/bhyverun_machdep.c
 index dad8f1e52..560c45c88 100644
 --- a/usr.sbin/bhyve/amd64/bhyverun_machdep.c
@@ -861,10 +872,10 @@ index d7a3a173e..7edb67245 100644
  #define IPC_COMMAND(set, name, function)			\
 diff --git a/usr.sbin/bhyve/migration.c b/usr.sbin/bhyve/migration.c
 new file mode 100644
-index 000000000..cd4e778cb
+index 000000000..d036a891c
 --- /dev/null
 +++ b/usr.sbin/bhyve/migration.c
-@@ -0,0 +1,1312 @@
+@@ -0,0 +1,1378 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -903,6 +914,12 @@ index 000000000..cd4e778cb
 + * "bhyvectl --vm=<name> --migrate=<host>[:<port>]".  bhyvectl opens the TCP
 + * connection and passes it to bhyve over the control socket, so bhyve does
 + * not need network access in its capability mode sandbox.
++ *
++ * With "bhyvectl --migrate-key=<file>" on the source and
++ * "-o migration.key=<file>" on the destination, the connection is a TLS 1.3
++ * session authenticated by the shared key file (see migration_tls.c).  The
++ * kernel encrypts the socket, so nothing below changes; a destination with
++ * a key accepts no unencrypted or unauthenticated connection.
 + *
 + * Protocol (all messages start with struct mig_hdr):
 + *
@@ -957,6 +974,7 @@ index 000000000..cd4e778cb
 +#include <vmmapi.h>
 +
 +#include "bhyverun.h"
++#include "config.h"
 +#include "debug.h"
 +#include "ipc.h"
 +#include "migration.h"
@@ -1566,8 +1584,13 @@ index 000000000..cd4e778cb
 +		snprintf(msg, msglen, "send: %s", strerror(errno));
 +		goto fail;
 +	}
-+	if (mig_recv_status(fd, msg, msglen) != 0)
++	if (mig_recv_status(fd, msg, msglen) != 0) {
++		/* What a source without the key sees. */
++		if (strncmp(msg, "connection lost", 15) == 0)
++			strlcat(msg, " (if the destination has a "
++			    "migration.key, use --migrate-key)", msglen);
 +		goto fail;
++	}
 +	EPRINTLN("migration: destination accepted: %ju MB guest memory, "
 +	    "%d vCPUs", (uintmax_t)(hello.lowmem + hello.highmem) >> 20,
 +	    guest_ncpus);
@@ -1805,10 +1828,12 @@ index 000000000..cd4e778cb
 + */
 +
 +static int
-+mig_listen_accept(const char *listen_addr)
++mig_listen_accept(const char *listen_addr, const struct migration_key *key)
 +{
 +	struct addrinfo hints, *res, *ai;
-+	char *host, *port, *buf;
++	struct sockaddr_storage ss;
++	socklen_t sslen;
++	char *host, *port, *buf, peer[NI_MAXHOST];
 +	int error, fd, s, one;
 +
 +	buf = strdup(listen_addr);
@@ -1863,14 +1888,44 @@ index 000000000..cd4e778cb
 +		return (-1);
 +	}
 +
-+	EPRINTLN("migration: waiting for incoming migration on %s",
-+	    listen_addr);
-+	do {
-+		fd = accept(s, NULL, NULL);
-+	} while (fd < 0 && errno == EINTR);
++	EPRINTLN("migration: waiting for %s migration on %s",
++	    key != NULL ? "an encrypted" : "an incoming", listen_addr);
++	for (;;) {
++		sslen = sizeof(ss);
++		fd = accept(s, (struct sockaddr *)&ss, &sslen);
++		if (fd < 0) {
++			if (errno == EINTR)
++				continue;
++			EPRINTLN("migration: accept: %s", strerror(errno));
++			break;
++		}
++		if (getnameinfo((struct sockaddr *)&ss, sslen, peer,
++		    sizeof(peer), NULL, 0, NI_NUMERICHOST) != 0)
++			strlcpy(peer, "?", sizeof(peer));
++		if (key == NULL) {
++			EPRINTLN("migration: unencrypted connection from %s",
++			    peer);
++			break;
++		}
++#ifndef NO_OPENSSL
++		/*
++		 * Whoever cannot authenticate is turned away, and the
++		 * migration keeps waiting for the real source.
++		 */
++		char tlserr[256];
++
++		if (migration_tls_start(fd, key, true, tlserr,
++		    sizeof(tlserr)) == 0) {
++			EPRINTLN("migration: encrypted connection from %s",
++			    peer);
++			break;
++		}
++		EPRINTLN("migration: rejected connection from %s: %s", peer,
++		    tlserr);
++#endif
++		close(fd);
++	}
 +	close(s);
-+	if (fd < 0)
-+		EPRINTLN("migration: accept: %s", strerror(errno));
 +	return (fd);
 +}
 +
@@ -2001,20 +2056,42 @@ index 000000000..cd4e778cb
 +	struct mig_verify_result vres;
 +	struct mig_hello hello;
 +	struct mig_hdr hdr;
++	struct migration_key key;
++	const char *keyfile;
++	char err[256];
 +	uint64_t npages, total;
 +	double t_start;
 +	int fd;
 +	bool done, have_state;
 +
-+	fd = mig_listen_accept(listen_addr);
++	keyfile = get_config_value("migration.key");
++	if (keyfile != NULL) {
++#ifdef NO_OPENSSL
++		EPRINTLN("migration: migration.key: bhyve was built without "
++		    "OpenSSL");
++		return (-1);
++#else
++		if (migration_tls_load_key(keyfile, &key, err,
++		    sizeof(err)) != 0) {
++			EPRINTLN("migration: %s", err);
++			return (-1);
++		}
++#endif
++	}
++	fd = mig_listen_accept(listen_addr, keyfile != NULL ? &key : NULL);
++	explicit_bzero(&key, sizeof(key));
 +	if (fd < 0)
 +		return (-1);
 +	mig_setup_socket(fd);
 +
++	memset(&hdr, 0, sizeof(hdr));
 +	if (mig_recv_hdr(fd, &hdr) != 0 || hdr.type != MIG_MSG_HELLO ||
 +	    hdr.len != sizeof(hello) ||
 +	    mig_read_full(fd, &hello, sizeof(hello)) != 0) {
-+		EPRINTLN("migration: handshake failed");
++		/* A TLS ClientHello starts with a handshake record. */
++		EPRINTLN("migration: handshake failed%s", keyfile == NULL &&
++		    ((uint8_t *)&hdr)[0] == 0x16 && ((uint8_t *)&hdr)[1] == 0x03 ?
++		    ": the source uses encryption, set migration.key" : "");
 +		goto fail;
 +	}
 +	hello.vmname[sizeof(hello.vmname) - 1] = '\0';
@@ -2179,10 +2256,10 @@ index 000000000..cd4e778cb
 +}
 diff --git a/usr.sbin/bhyve/migration.h b/usr.sbin/bhyve/migration.h
 new file mode 100644
-index 000000000..f674b5e7c
+index 000000000..1fe2a294c
 --- /dev/null
 +++ b/usr.sbin/bhyve/migration.h
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,57 @@
 +/*-
 + * SPDX-License-Identifier: BSD-2-Clause
 + *
@@ -2213,17 +2290,297 @@ index 000000000..f674b5e7c
 +#ifndef _BHYVE_MIGRATION_H_
 +#define	_BHYVE_MIGRATION_H_
 +
++#include <stdbool.h>
++#include <stddef.h>
++
 +#define	MIGRATION_DEFAULT_PORT		24983
 +#define	MIGRATION_DEFAULT_DOWNTIME_MS	300
 +#define	MIGRATION_DEFAULT_MAX_ROUNDS	30
 +
 +struct vmctx;
 +
++/*
++ * Encryption of the migration connection (migration_tls.c), shared by
++ * bhyve (destination) and bhyvectl (source).
++ */
++struct migration_key {
++	unsigned char	psk[32];
++};
++
++int	migration_tls_load_key(const char *path, struct migration_key *key,
++	    char *err, size_t errlen);
++int	migration_tls_start(int fd, const struct migration_key *key,
++	    bool server, char *err, size_t errlen);
++
 +/* Destination side, called from main() before the vCPUs are resumed. */
 +int	migrate_receive(struct vmctx *ctx, const char *listen_addr);
 +void	migrate_receive_finish(void);
 +
 +#endif /* _BHYVE_MIGRATION_H_ */
+diff --git a/usr.sbin/bhyve/migration_tls.c b/usr.sbin/bhyve/migration_tls.c
+new file mode 100644
+index 000000000..ae93959e0
+--- /dev/null
++++ b/usr.sbin/bhyve/migration_tls.c
+@@ -0,0 +1,258 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 Florian Paul Azim Hoberg (@gyptazy) <gyptazy@gyptazy.com>
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
++ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
++ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
++ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
++ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
++ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
++ * SUCH DAMAGE.
++ */
++
++/*
++ * Encryption of the migration connection.
++ *
++ * Both hosts hold the same secret key file.  The connection becomes a
++ * TLS 1.3 session that is authenticated by a pre-shared key derived from
++ * that file; no certificates are involved.  The key exchange always
++ * includes an ephemeral (EC)DH share (psk_dhe_ke), so a recorded
++ * migration cannot be decrypted later, even by someone who obtains the
++ * key file.  A peer without the key cannot complete the handshake, in
++ * either direction: the source only sends the guest to a destination that
++ * holds the key, and the destination only accepts a guest from a source
++ * that holds it.
++ *
++ * Only the handshake runs in OpenSSL.  The session keys are then handed to
++ * the kernel (KTLS), which encrypts and authenticates every record in both
++ * directions.  The rest of the migration code keeps using plain read(2)
++ * and writev(2) on the socket, and bhyvectl can still pass the connected
++ * socket to the sandboxed bhyve process.  The handshake fails if the
++ * kernel does not take over both directions, so a connection that was
++ * asked to be encrypted never carries plain text.
++ */
++
++#include <sys/param.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/time.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <openssl/err.h>
++#include <openssl/evp.h>
++#include <openssl/ssl.h>
++
++#include "migration.h"
++
++#define	MIG_TLS_IDENTITY	"bhyve-migration"
++/* Has a SHA-256 PRF, as TLS 1.3 PSKs without a session require. */
++#define	MIG_TLS_CIPHER		"TLS_AES_128_GCM_SHA256"
++#define	MIG_TLS_KEY_MIN		32	/* characters, e.g. 64 hex digits */
++#define	MIG_TLS_KEY_MAX		4096
++#define	MIG_TLS_TIMEOUT		15	/* seconds for the handshake */
++
++int
++migration_tls_load_key(const char *path, struct migration_key *key,
++    char *err, size_t errlen)
++{
++	struct stat sb;
++	char buf[MIG_TLS_KEY_MAX + 1];
++	ssize_t n;
++	size_t len;
++	int fd, error;
++
++	error = -1;
++	fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd < 0) {
++		snprintf(err, errlen, "%s: %s", path, strerror(errno));
++		return (-1);
++	}
++	if (fstat(fd, &sb) != 0) {
++		snprintf(err, errlen, "%s: %s", path, strerror(errno));
++		goto out;
++	}
++	if (!S_ISREG(sb.st_mode)) {
++		snprintf(err, errlen, "%s: not a regular file", path);
++		goto out;
++	}
++	if ((sb.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
++		snprintf(err, errlen, "%s: must not be accessible by group "
++		    "or others (chmod 600)", path);
++		goto out;
++	}
++	len = 0;
++	while (len < sizeof(buf) &&
++	    (n = read(fd, buf + len, sizeof(buf) - len)) != 0) {
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			snprintf(err, errlen, "%s: %s", path, strerror(errno));
++			goto out;
++		}
++		len += n;
++	}
++	/* "openssl rand -hex 32 > file" and an editor give the same key. */
++	while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
++	    buf[len - 1] == ' ' || buf[len - 1] == '\t'))
++		len--;
++	if (len > MIG_TLS_KEY_MAX) {
++		snprintf(err, errlen, "%s: longer than %d bytes", path,
++		    MIG_TLS_KEY_MAX);
++		goto out;
++	}
++	if (len < MIG_TLS_KEY_MIN) {
++		snprintf(err, errlen, "%s: shorter than %d characters, "
++		    "create it with \"openssl rand -hex 32\"", path,
++		    MIG_TLS_KEY_MIN);
++		goto out;
++	}
++	if (EVP_Digest(buf, len, key->psk, NULL, EVP_sha256(), NULL) != 1) {
++		snprintf(err, errlen, "SHA-256 failed");
++		goto out;
++	}
++	error = 0;
++out:
++	explicit_bzero(buf, sizeof(buf));
++	close(fd);
++	return (error);
++}
++
++static unsigned int
++mig_tls_client_psk(SSL *ssl, const char *hint __unused, char *identity,
++    unsigned int max_identity_len, unsigned char *psk,
++    unsigned int max_psk_len)
++{
++	const struct migration_key *key = SSL_get_app_data(ssl);
++
++	if (max_psk_len < sizeof(key->psk) ||
++	    strlcpy(identity, MIG_TLS_IDENTITY, max_identity_len) >=
++	    max_identity_len)
++		return (0);
++	memcpy(psk, key->psk, sizeof(key->psk));
++	return (sizeof(key->psk));
++}
++
++static unsigned int
++mig_tls_server_psk(SSL *ssl, const char *identity, unsigned char *psk,
++    unsigned int max_psk_len)
++{
++	const struct migration_key *key = SSL_get_app_data(ssl);
++
++	if (identity == NULL || strcmp(identity, MIG_TLS_IDENTITY) != 0 ||
++	    max_psk_len < sizeof(key->psk))
++		return (0);
++	memcpy(psk, key->psk, sizeof(key->psk));
++	return (sizeof(key->psk));
++}
++
++static void
++mig_tls_timeout(int fd, int seconds)
++{
++	struct timeval tv = { .tv_sec = seconds };
++
++	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++}
++
++int
++migration_tls_start(int fd, const struct migration_key *key, bool server,
++    char *err, size_t errlen)
++{
++	SSL_CTX *ctx;
++	SSL *ssl;
++	unsigned long e;
++	int error, ret;
++
++	error = -1;
++	ssl = NULL;
++	ctx = SSL_CTX_new(server ? TLS_server_method() : TLS_client_method());
++	if (ctx == NULL) {
++		snprintf(err, errlen, "cannot create TLS context");
++		return (-1);
++	}
++	if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 ||
++	    SSL_CTX_set_ciphersuites(ctx, MIG_TLS_CIPHER) != 1) {
++		snprintf(err, errlen, "cannot configure TLS 1.3");
++		goto out;
++	}
++	/*
++	 * No session tickets: they would arrive as non-data records after
++	 * the handshake, which plain read(2) on a KTLS socket cannot take.
++	 */
++	SSL_CTX_set_options(ctx, SSL_OP_ENABLE_KTLS | SSL_OP_NO_TICKET);
++	(void)SSL_CTX_set_num_tickets(ctx, 0);
++	if (server)
++		SSL_CTX_set_psk_server_callback(ctx, mig_tls_server_psk);
++	else
++		SSL_CTX_set_psk_client_callback(ctx, mig_tls_client_psk);
++
++	if ((ssl = SSL_new(ctx)) == NULL || SSL_set_fd(ssl, fd) != 1) {
++		snprintf(err, errlen, "cannot create TLS session");
++		goto out;
++	}
++	SSL_set_app_data(ssl, __DECONST(void *, key));
++
++	/* An unresponsive peer must not block an incoming migration. */
++	mig_tls_timeout(fd, MIG_TLS_TIMEOUT);
++	ERR_clear_error();
++	errno = 0;
++	ret = server ? SSL_accept(ssl) : SSL_connect(ssl);
++	mig_tls_timeout(fd, 0);
++	if (ret != 1) {
++		e = ERR_peek_last_error();
++		if (e != 0)
++			snprintf(err, errlen, "TLS handshake failed: %s%s",
++			    ERR_reason_error_string(e),
++			    ERR_GET_REASON(e) == SSL_R_BINDER_DOES_NOT_VERIFY ||
++			    ERR_GET_REASON(e) == SSL_R_TLSV1_ALERT_DECRYPT_ERROR ?
++			    " (the hosts use different keys)" :
++			    ERR_GET_REASON(e) == SSL_R_WRONG_VERSION_NUMBER ?
++			    " (the peer does not use encryption)" : "");
++		else if (errno == EAGAIN)
++			snprintf(err, errlen, "TLS handshake timed out");
++		else if (errno != 0)
++			snprintf(err, errlen, "TLS handshake failed: %s",
++			    strerror(errno));
++		else
++			snprintf(err, errlen, "TLS handshake failed: "
++			    "connection closed by peer%s", server ? "" :
++			    " (does it have the same key?)");
++		goto out;
++	}
++	if (!BIO_get_ktls_send(SSL_get_wbio(ssl)) ||
++	    !BIO_get_ktls_recv(SSL_get_rbio(ssl))) {
++		snprintf(err, errlen, "the kernel cannot take over the TLS "
++		    "session (is kern.ipc.tls.enable set?)");
++		goto out;
++	}
++	error = 0;
++out:
++	/*
++	 * Only frees the userland state.  The socket stays open and keeps
++	 * its kernel TLS session; nothing is sent to the peer.
++	 */
++	SSL_free(ssl);
++	SSL_CTX_free(ctx);
++	return (error);
++}
 diff --git a/usr.sbin/bhyve/snapshot.c b/usr.sbin/bhyve/snapshot.c
 index eabe6ab47..e83e53b4e 100644
 --- a/usr.sbin/bhyve/snapshot.c
@@ -2396,8 +2753,28 @@ index 8bebdafd6..358bc9481 100644
  
  int vm_snapshot_guest2host_addr(struct vmctx *ctx, void **addrp, size_t len,
      bool restore_null, struct vm_snapshot_meta *meta);
+diff --git a/usr.sbin/bhyvectl/Makefile b/usr.sbin/bhyvectl/Makefile
+index e5c6ad18d..0854ff751 100644
+--- a/usr.sbin/bhyvectl/Makefile
++++ b/usr.sbin/bhyvectl/Makefile
+@@ -21,6 +21,15 @@ CFLAGS+= -DBHYVE_SNAPSHOT
+ # usr.sbin/bhyve/snapshot.h needs ucl header
+ CFLAGS+= -I${SRCTOP}/contrib/libucl/include
+ CFLAGS+= -I${SRCTOP}/usr.sbin/bhyve
++
++# Encrypted migration (shared with bhyve).
++.if ${MK_OPENSSL} != "no"
++.PATH: ${SRCTOP}/usr.sbin/bhyve
++SRCS+=	migration_tls.c
++LIBADD+= ssl crypto
++.else
++CFLAGS+= -DNO_OPENSSL
++.endif
+ .endif
+ 
+ .include <bsd.prog.mk>
 diff --git a/usr.sbin/bhyvectl/bhyvectl.c b/usr.sbin/bhyvectl/bhyvectl.c
-index 8c37b670a..416d04a7b 100644
+index 8c37b670a..cac3a53f8 100644
 --- a/usr.sbin/bhyvectl/bhyvectl.c
 +++ b/usr.sbin/bhyvectl/bhyvectl.c
 @@ -52,6 +52,10 @@
@@ -2411,7 +2788,7 @@ index 8c37b670a..416d04a7b 100644
  #include "snapshot.h"
  #endif
  
-@@ -72,6 +76,10 @@ static int run;
+@@ -72,6 +76,11 @@ static int run;
  static int get_cpu_topology;
  #ifdef BHYVE_SNAPSHOT
  static int vm_suspend_opt;
@@ -2419,20 +2796,22 @@ index 8c37b670a..416d04a7b 100644
 +static int migrate_verify;
 +static unsigned long migrate_downtime = MIGRATION_DEFAULT_DOWNTIME_MS;
 +static unsigned long migrate_rounds = MIGRATION_DEFAULT_MAX_ROUNDS;
++static const char *migrate_keyfile;
  #endif
  
  static int get_all;
-@@ -85,6 +93,9 @@ enum {
+@@ -85,6 +94,10 @@ enum {
  #ifdef BHYVE_SNAPSHOT
  	SET_CHECKPOINT_FILE,
  	SET_SUSPEND_FILE,
 +	SET_MIGRATE,
 +	SET_MIGRATE_DOWNTIME,
 +	SET_MIGRATE_ROUNDS,
++	SET_MIGRATE_KEY,
  #endif
  	OPT_LAST,
  };
-@@ -137,6 +148,11 @@ setup_options(void)
+@@ -137,6 +150,12 @@ setup_options(void)
  #ifdef BHYVE_SNAPSHOT
  		{ "checkpoint", 	REQ_ARG, 0,	SET_CHECKPOINT_FILE},
  		{ "suspend", 		REQ_ARG, 0,	SET_SUSPEND_FILE},
@@ -2441,20 +2820,22 @@ index 8c37b670a..416d04a7b 100644
 +		{ "migrate-verify",	NO_ARG,	&migrate_verify, 1 },
 +		{ "migrate-downtime",	REQ_ARG, 0,	SET_MIGRATE_DOWNTIME },
 +		{ "migrate-rounds",	REQ_ARG, 0,	SET_MIGRATE_ROUNDS },
++		{ "migrate-key",	REQ_ARG, 0,	SET_MIGRATE_KEY },
  #endif
  	};
  
-@@ -154,6 +170,9 @@ usage(const struct option *opts)
+@@ -154,6 +173,10 @@ usage(const struct option *opts)
  #ifdef BHYVE_SNAPSHOT
  	    [SET_CHECKPOINT_FILE] = "filename",
  	    [SET_SUSPEND_FILE] = "filename",
 +	    [SET_MIGRATE] = "host[:port]",
 +	    [SET_MIGRATE_DOWNTIME] = "milliseconds",
 +	    [SET_MIGRATE_ROUNDS] = "count",
++	    [SET_MIGRATE_KEY] = "keyfile",
  #endif
  	};
  	(void)fprintf(stderr, "Usage: %s --vm=<vmname>\n", progname);
-@@ -320,6 +339,150 @@ snapshot_request(const char *vmname, char *file, bool suspend)
+@@ -320,6 +343,181 @@ snapshot_request(const char *vmname, char *file, bool suspend)
  
  	return (send_message(vmname, nvl));
  }
@@ -2518,7 +2899,9 @@ index 8c37b670a..416d04a7b 100644
 +
 +/*
 + * Ask bhyve to migrate the VM to 'target' and wait for the outcome.  The
-+ * connection to the destination is made here and handed to bhyve.
++ * connection to the destination is made here and handed to bhyve.  With a
++ * key file, the TLS handshake is done here as well: bhyve then gets a
++ * socket that the kernel already encrypts.
 + */
 +static int
 +migrate_request(const char *vmname, const char *target)
@@ -2526,9 +2909,36 @@ index 8c37b670a..416d04a7b 100644
 +	struct sockaddr_un addr;
 +	nvlist_t *nvl, *reply;
 +	int error, fd, socket_fd;
++#ifndef NO_OPENSSL
++	struct migration_key key;
++	char err[256];
++
++	if (migrate_keyfile != NULL &&
++	    migration_tls_load_key(migrate_keyfile, &key, err,
++	    sizeof(err)) != 0) {
++		fprintf(stderr, "%s\n", err);
++		return (errno = EINVAL);
++	}
++#else
++	if (migrate_keyfile != NULL) {
++		fprintf(stderr, "--migrate-key: built without OpenSSL\n");
++		return (errno = EINVAL);
++	}
++#endif
 +
 +	if ((fd = connect_migration_target(target)) < 0)
 +		return (EHOSTUNREACH);
++#ifndef NO_OPENSSL
++	if (migrate_keyfile != NULL) {
++		error = migration_tls_start(fd, &key, false, err, sizeof(err));
++		explicit_bzero(&key, sizeof(key));
++		if (error != 0) {
++			fprintf(stderr, "%s: %s\n", target, err);
++			close(fd);
++			return (errno = EAUTH);
++		}
++	}
++#endif
 +
 +	socket_fd = socket(PF_UNIX, SOCK_STREAM, 0);
 +	if (socket_fd < 0) {
@@ -2593,6 +3003,8 @@ index 8c37b670a..416d04a7b 100644
 +			    (uintmax_t)nvlist_get_number(reply,
 +			    "verified_pages"),
 +			    nvlist_get_number(reply, "verify_us") / 1000.0);
++		printf("  encryption:      %s\n", migrate_keyfile != NULL ?
++		    "TLS 1.3, AES-128-GCM in the kernel" : "none");
 +		printf("  total time:      %.1f ms\n",
 +		    nvlist_get_number(reply, "total_us") / 1000.0);
 +		printf("  downtime:        %.1f ms\n",
@@ -2605,7 +3017,7 @@ index 8c37b670a..416d04a7b 100644
  #endif
  
  int
-@@ -334,6 +497,7 @@ main(int argc, char *argv[])
+@@ -334,6 +532,7 @@ main(int argc, char *argv[])
  	struct option *opts;
  #ifdef BHYVE_SNAPSHOT
  	char *checkpoint_file = NULL;
@@ -2613,7 +3025,7 @@ index 8c37b670a..416d04a7b 100644
  #endif
  
  	opts = setup_options();
-@@ -378,6 +542,15 @@ main(int argc, char *argv[])
+@@ -378,6 +577,18 @@ main(int argc, char *argv[])
  			checkpoint_file = optarg;
  			vm_suspend_opt = (ch == SET_SUSPEND_FILE);
  			break;
@@ -2626,10 +3038,13 @@ index 8c37b670a..416d04a7b 100644
 +		case SET_MIGRATE_ROUNDS:
 +			migrate_rounds = strtoul(optarg, NULL, 0);
 +			break;
++		case SET_MIGRATE_KEY:
++			migrate_keyfile = optarg;
++			break;
  #endif
  		default:
  			usage(opts);
-@@ -393,6 +566,8 @@ main(int argc, char *argv[])
+@@ -393,6 +604,8 @@ main(int argc, char *argv[])
  #ifdef BHYVE_SNAPSHOT
  	if (checkpoint_file)
  		action_opts++;
@@ -2638,7 +3053,7 @@ index 8c37b670a..416d04a7b 100644
  #endif
  
  	if (action_opts > 1) {
-@@ -522,6 +697,8 @@ main(int argc, char *argv[])
+@@ -522,6 +735,8 @@ main(int argc, char *argv[])
  #ifdef BHYVE_SNAPSHOT
  	if (!error && checkpoint_file)
  		error = snapshot_request(vmname, checkpoint_file, vm_suspend_opt);
